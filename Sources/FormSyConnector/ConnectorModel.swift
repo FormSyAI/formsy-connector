@@ -490,7 +490,7 @@ final class ConnectorModel {
             let data = previous.diagnostics
             let age = Date().timeIntervalSince(previous.checkedAt)
             let pollingServer = data.gitReceipt != nil && ["pending", "unavailable"].contains(data.serverIngested)
-            let pollingCapture = data.captureEnabled == true && sessionID != nil && (data.activities ?? 0) == 0
+            let pollingCapture = data.captureEnabled == true && sessionID != nil && !data.hasCapturedActivities
             let webExpired = previous.webCheckedAt.map { Date().timeIntervalSince($0) >= 300 } ?? false
             if age < 12 || (!pollingServer && !pollingCapture && !webExpired && Date().timeIntervalSince(base.verifiedAt) < 300) {
                 return
@@ -867,7 +867,7 @@ final class ConnectorModel {
         if data.captureEnabled == false { return .resume }
         if data.workerState != "running" { return .reconnect }
         if session == nil { return .newChat }
-        return (data.activities ?? 0) == 0 ? .continueChat : .none
+        return data.hasCapturedActivities ? .none : .continueChat
     }
 
     func link(_ item: LinkStage) -> LinkStatus {
@@ -894,7 +894,8 @@ final class ConnectorModel {
             case .continueChat:
                 return .init(label: "等候活动", detail: "监听正在运行。打开所选对话并发送一条消息", tone: .warning)
             case .none:
-                return .init(label: "已有采集", detail: "这条会话的 \(data.activities ?? 0) 条活动已保存在本机", tone: .good)
+                let detail = data.activities.map { "这条会话的 \($0) 条活动已保存在本机" } ?? "这条会话的活动已保存在本机"
+                return .init(label: "已有采集", detail: detail, tone: .good)
             }
         case .project:
             if let project = data.projectName ?? data.projectID {

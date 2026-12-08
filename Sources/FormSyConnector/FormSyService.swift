@@ -14,6 +14,7 @@ struct FormSyDiagnostics {
     var sessionBindingState = "not_checked"
     var sessionBindingProblem: String?
     var activities: Int?
+    var hasCapturedActivities = false
     var projectID: String?
     var projectName: String?
     var matchingProjects: [FormSyProject]?
@@ -272,6 +273,7 @@ struct FormSyService {
         result.sessionBindingState = "not_checked"
         result.sessionBindingProblem = nil
         result.activities = nil
+        result.hasCapturedActivities = false
         result.formsySessionID = nil
         result.connectionID = nil
         result.uploadState = "not_checked"
@@ -343,6 +345,7 @@ struct FormSyService {
             result.sessionBound = result.sessionBindingState == "bound"
             result.activities = (row["collection"] as? JSON)?["activities"] as? Int
                 ?? ((captureInfo["sessions"] as? [String: JSON])?[sessionID])?["activities"] as? Int
+            result.hasCapturedActivities = (result.activities ?? 0) > 0 || row["has_captured_activities"] as? Bool == true
             result.formsySessionID = row["session_id"] as? String
             result.uploadState = row["upload_state"] as? String ?? "not_checked"
             result.gitConfirmed = row["git_confirmed"] as? Bool ?? false
@@ -386,6 +389,10 @@ struct FormSyService {
         }
         guard let consent = upload["consent"] as? JSON else { return true }
         guard consent["source_session_id"] as? String == sessionID else { return false }
+        if (upload["consent_activities_exported"] as? Int ?? 0) > 0 {
+            result.hasCapturedActivities = true
+            if result.activities == 0 { result.activities = nil }
+        }
         if !result.gitConfirmed, connectionID == nil, upload["upload_revoked"] as? Bool != true {
             result.uploadState = "authorized_waiting_publication"
         }
@@ -793,19 +800,32 @@ struct FormSyService {
            let updated = format.date(from: stamp), (0...120).contains(Date().timeIntervalSince(updated)), kill(pid, 0) == 0 {
             result["worker"] = "running"
         }
-        guard let sessionID, let state = try? Self.statePath(sessionID),
-              let row = (worker["sessions"] as? [String: JSON])?[sessionID], row["source_session_id"] as? String == sessionID,
-              row["binding_status"] as? String == "bound", let nativeSession = row["session_id"] as? String,
-              Self.identifier(nativeSession) else { return result }
+        guard let sessionID, let state = try? Self.statePath(sessionID) else { return result }
         let scope = await observation(cli, ["history-candidates", "--state", state, "--source-session", sessionID,
-                                            "--repo", worktree.path, "--limit", "1"], cwd: worktree, timeout: 2)
-        guard scope["source_session_id"] as? String == sessionID, let worktreeID = scope["worktree_id"] as? String,
-              Self.worktreeIdentity(worktreeID), scope["binding_event_id"] is String,
-              scope["session_id"] as? String == nativeSession else { return result }
-        result["session_diagnostics"] = [sessionID: ["binding_status": "bound", "session_id": nativeSession,
-                                                      "source_session_id": sessionID, "repository": worktree.path, "worktree_id": worktreeID,
-                                                      "collection": ["activities": row["activities"] ?? NSNull()]]]
+                                            "--repo", worktree.path, "--limit", "1"], cwd: worktree, timeout: 6)
+        let workerRow = (worker["sessions"] as? [String: JSON])?[sessionID]
+        if let row = Self.boundHistorySnapshot(scope, worker: workerRow, source: sessionID, worktree: worktree) {
+            result["session_diagnostics"] = [sessionID: row]
+        }
         return result
+    }
+
+    static func boundHistorySnapshot(_ history: JSON, worker: JSON?, source: String, worktree: URL) -> JSON? {
+        // The CLI checks the exact repository against the persisted registration.
+        // The worker can still report an older binding or no binding at all.
+        guard history["source_session_id"] as? String == source,
+              history["local_only"] as? Bool == true,
+              let session = history["session_id"] as? String, identifier(session),
+              let worktreeID = history["worktree_id"] as? String, worktreeIdentity(worktreeID),
+              let event = history["binding_event_id"] as? String, !event.isEmpty else { return nil }
+        var row: JSON = ["binding_status": "bound", "session_id": session, "source_session_id": source,
+                         "repository": worktree.path, "worktree_id": worktreeID,
+                         "has_captured_activities": (history["activities"] as? [JSON])?.isEmpty == false]
+        if worker?["source_session_id"] as? String == source, worker?["session_id"] as? String == session,
+           worker?["binding_status"] as? String == "bound", let count = worker?["activities"] as? Int {
+            row["collection"] = ["activities": count]
+        }
+        return row
     }
 
     func call(_ arguments: [String], cwd: URL? = nil, timeout: TimeInterval = 40) async throws -> CommandOutput {

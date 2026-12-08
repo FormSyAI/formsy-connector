@@ -3,6 +3,20 @@ import Testing
 @testable import FormSyConnector
 
 struct UploadContextTests {
+    @Test func readsExactBindingEvenWhenTheWorkerSnapshotHasNotCaughtUp() {
+        let worktree = URL(fileURLWithPath: "/tmp/connector-worktree")
+        let history: FormSyService.JSON = ["source_session_id": "source-1", "session_id": "native-1",
+                                           "worktree_id": String(repeating: "a", count: 64), "binding_event_id": "binding-1",
+                                           "local_only": true, "activities": [["activity_id": "first"]]]
+        let stale: FormSyService.JSON = ["source_session_id": "source-1", "session_id": "", "activities": 0]
+        let binding = FormSyService.boundHistorySnapshot(history, worker: stale, source: "source-1", worktree: worktree)
+        #expect(binding?["binding_status"] as? String == "bound")
+        #expect(binding?["session_id"] as? String == "native-1")
+        #expect(binding?["has_captured_activities"] as? Bool == true)
+        #expect(binding?["collection"] == nil)
+        #expect(FormSyService.boundHistorySnapshot(history, worker: stale, source: "other", worktree: worktree) == nil)
+    }
+
     @Test func distinguishesCollectorsByStableProviderIdentity() {
         let actor: FormSyService.JSON = ["provider": "github", "provider_instance": "https://github.com",
                                          "id": "11", "login": "original"]

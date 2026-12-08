@@ -505,7 +505,8 @@ struct ConnectorView: View {
             if let info = data {
                 switch selected {
                 case .capture:
-                    facts([("CLI", info.cliVersion ?? "未安装"), ("SOP", info.sopVersion ?? "未就绪"), ("会话活动", info.activities.map { "\($0) 条" } ?? "尚未发现")])
+                    facts([("CLI", info.cliVersion ?? "未安装"), ("SOP", info.sopVersion ?? "未就绪"),
+                           ("会话活动", info.activities.map { "\($0) 条" } ?? (info.hasCapturedActivities ? "已采集" : "尚未发现"))])
                     captureNextStep
                 case .project:
                     facts([("工作树", model.worktree?.name ?? "—"), ("Git 仓库", info.repository ?? info.remote ?? "尚未读取"), ("项目", info.projectName ?? info.projectID ?? "未关联"), ("会话绑定", model.session == nil ? "未选择会话" : info.sessionBound ? "已绑定" : "待核验")])
