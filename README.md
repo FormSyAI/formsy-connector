@@ -11,7 +11,9 @@ FormSy Connector 是 macOS 原生应用。选择本地 Git 仓库后，应用按
 open "$HOME/Applications/FormSy Connector.app"
 ```
 
-在应用中选择 Git 仓库。如果 linked worktree 的共享 `.git` 位于受 macOS 保护的目录，可先在选择器中选中原仓库，再从列表选择 linked worktree。点击会话旁的铅笔可修改 Codex 保存的标题。新建对话会在 Codex 打开所选工作树。发送消息后，应用会自动检查所选会话的采集和绑定状态。
+在应用中选择 Git 仓库。Connector 会保存所选目录的只读访问书签。如果 linked worktree 的共享 `.git` 位于受 macOS 保护的目录，可先在选择器中选中原仓库，再从列表选择 linked worktree。右键工作树可移除并停止 Connector 追踪，Git 工作树和会话会留在本机。再次通过「打开 Git 仓库」选择该工作树即可恢复。点击会话旁的铅笔可修改 Codex 保存的标题。新建对话会在 Codex 打开所选工作树。发送消息后，应用会自动检查所选会话的采集和绑定状态。
+
+发布时通过 `FORMSY_CONNECTOR_SIGNING_IDENTITY` 指定同一 Apple 签名身份，macOS 才能在更新后沿用系统文件访问授权。默认的本地临时签名随构建变化，macOS 可能重新要求确认。
 
 确认项目后，应用会关联已采集且归属当前工作树的会话，并依次检查已有授权、Git 回执、Server 入库和 Web 可见性。等待采集、Git 回执或入库时，应用在前台会自动重查。首次上传仍需确认活动范围。正式站的会话内容通过浏览器登录访问，应用会在需要时提供对应会话链接。
 

@@ -53,11 +53,33 @@ enum ConnectorSheet: Identifiable {
     }
 }
 
-extension LinkTone {
-    var color: Color {
+private enum ConnectorAppearance: String, CaseIterable, Identifiable {
+    case system, light, dark
+
+    var id: Self { self }
+
+    var title: String {
         switch self {
-        case .good: Color(red: 0.07, green: 0.51, blue: 0.36)
-        case .warning: Color(red: 0.61, green: 0.35, blue: 0.04)
+        case .system: "跟随系统"
+        case .light: "日间模式"
+        case .dark: "夜间模式"
+        }
+    }
+
+    var colorScheme: ColorScheme? {
+        switch self {
+        case .system: nil
+        case .light: .light
+        case .dark: .dark
+        }
+    }
+}
+
+extension LinkTone {
+    func color(in scheme: ColorScheme) -> Color {
+        switch self {
+        case .good: scheme == .dark ? .mint : Color(red: 0.07, green: 0.51, blue: 0.36)
+        case .warning: scheme == .dark ? .orange : Color(red: 0.61, green: 0.35, blue: 0.04)
         case .neutral: .secondary
         }
     }
@@ -65,14 +87,15 @@ extension LinkTone {
 
 struct LinkBadge: View {
     let status: LinkStatus
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         Text(status.label)
             .font(.caption.weight(.semibold))
-            .foregroundStyle(status.tone.color)
+            .foregroundStyle(status.tone.color(in: colorScheme))
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
-            .background(status.tone.color.opacity(0.11), in: Capsule())
+            .background(status.tone.color(in: colorScheme).opacity(0.11), in: Capsule())
             .fixedSize()
     }
 }
@@ -82,6 +105,7 @@ struct ConnectorView: View {
     let model: ConnectorModel
     @ConnectorState private var sheet: ConnectorSheet?
     @ConnectorState private var didLoadWorkspace = false
+    @AppStorage("appearance", store: ConnectorSettings.defaults) private var appearance = ConnectorAppearance.system
     @Environment(\.scenePhase) private var phase
     @Environment(\.colorScheme) private var colorScheme
 
@@ -126,6 +150,7 @@ struct ConnectorView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .background(Color(nsColor: .windowBackgroundColor))
+        .preferredColorScheme(appearance.colorScheme)
         .sheet(item: $sheet) { destination in
             switch destination {
             case .settings: SettingsSheet(model: model)
@@ -186,12 +211,18 @@ struct ConnectorView: View {
                     Text("工作树").font(.caption.weight(.semibold)).foregroundStyle(.secondary).padding(.top, 5)
                     ForEach(model.worktrees) { tree in
                         Button { Task { await model.selectWorktree(tree) } } label: {
-                            let kind = tree.id == model.worktrees.first?.id ? "主工作树" : "链接工作树"
+                            let kind = tree.id == model.primaryWorktreeID ? "主工作树" : "链接工作树"
                             sidebarRow(tree.name, subtitle: "\(kind) · \(tree.branch ?? "分离的 HEAD")",
                                        icon: "arrow.triangle.branch", selected: model.worktree?.id == tree.id)
                         }
                         .buttonStyle(.plain)
                         .help(tree.url.path)
+                        .contextMenu {
+                            Button("移除并停止追踪", systemImage: "minus.circle") {
+                                Task { await model.stopTrackingWorktree(tree) }
+                            }
+                            .disabled(model.operation != nil || sheet != nil)
+                        }
                         .disabled(model.operation != nil)
                     }
 
@@ -199,7 +230,8 @@ struct ConnectorView: View {
                     if let issue = model.sessionsProblem {
                         Text(issue).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     } else if model.sessions.isEmpty {
-                        Text("当前工作树没有已保存的会话").font(.caption).foregroundStyle(.secondary)
+                        Text(model.worktree == nil ? "未选择工作树" : "当前工作树没有已保存的会话")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
                     ForEach(model.sessions) { chat in
                         HStack(spacing: 2) {
@@ -328,6 +360,13 @@ struct ConnectorView: View {
         HStack(spacing: 11) {
             Label("连接诊断", systemImage: "point.3.connected.trianglepath.dotted").font(.headline)
             Spacer()
+            Menu {
+                Picker("外观", selection: $appearance) {
+                    ForEach(ConnectorAppearance.allCases) { option in Text(option.title).tag(option) }
+                }
+            } label: {
+                Label("外观", systemImage: colorScheme == .dark ? "moon" : "sun.max")
+            }
             Button { sheet = .setup } label: { Label("组件状态", systemImage: "shippingbox") }
             if model.worktree != nil {
                 Button { Task { await model.reconnect() } } label: { Label("重新连接", systemImage: "arrow.clockwise.circle") }
@@ -431,7 +470,7 @@ struct ConnectorView: View {
                 let status = model.link(item)
                 Button { model.stage = item } label: {
                     HStack(spacing: 9) {
-                        Image(systemName: item.symbol).frame(width: 24).foregroundStyle(status.tone.color)
+                        Image(systemName: item.symbol).frame(width: 24).foregroundStyle(status.tone.color(in: colorScheme))
                         VStack(alignment: .leading, spacing: 3) {
                             Text(item.title).font(.callout.weight(.semibold))
                             Text(status.detail).font(.caption2).foregroundStyle(.secondary).lineLimit(1)

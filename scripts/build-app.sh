@@ -18,7 +18,7 @@ install -m 0644 -- Packaging/Info.plist "$app/Contents/Info.plist"
 install -m 0644 -- Packaging/FormSyConnector.icns "$app/Contents/Resources/FormSyConnector.icns"
 install -m 0644 -- Packaging/com.formsy.connector.updates.plist "$app/Contents/Library/LaunchAgents/com.formsy.connector.updates.plist"
 plutil -lint "$app/Contents/Info.plist" "$app/Contents/Library/LaunchAgents/com.formsy.connector.updates.plist"
-codesign --force --sign - "$app"
+codesign --force --sign "${FORMSY_CONNECTOR_SIGNING_IDENTITY:--}" "$app"
 codesign --verify --strict "$app"
 
 if [[ -e "$destination" ]]; then
