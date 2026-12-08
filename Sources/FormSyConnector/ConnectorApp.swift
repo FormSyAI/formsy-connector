@@ -40,7 +40,7 @@ struct ConnectorApp: App {
 enum ConnectorSheet: Identifiable {
     case settings, setup, project, upload, rename(CodexSession)
     case projectTrace(FormSyProjectScope, CodexWorktree)
-    case codexWorktrees([CodexWorktree])
+    case codexWorktrees([CodexWorktreeProject])
     case newWorktree(CodexWorktree)
 
     var id: String {
@@ -100,6 +100,7 @@ struct ConnectorView: View {
     @ConnectorState private var sheet: ConnectorSheet?
     @ConnectorState private var didLoadWorkspace = false
     @ConnectorState private var readingCodexWorktrees = false
+    @ConnectorState private var collapsedWorktreeID: String?
     @AppStorage("appearance", store: ConnectorSettings.defaults) private var appearance = ConnectorAppearance.system
     @Environment(\.scenePhase) private var phase
     @Environment(\.colorScheme) private var colorScheme
@@ -154,9 +155,9 @@ struct ConnectorView: View {
             case .projectTrace(let project, let tree): ProjectTraceSheet(model: model, project: project, worktree: tree)
             case .upload: UploadSheet(model: model)
             case .rename(let session): RenameSheet(model: model, session: session)
-            case .codexWorktrees(let trees):
-                CodexWorktreesSheet(worktrees: trees) { tree in
-                    try await model.openRepository(at: tree.url, rememberAccess: false)
+            case .codexWorktrees(let projects):
+                CodexWorktreesSheet(projects: projects) { selected in
+                    await model.importCodexProjects(selected)
                 }
             case .newWorktree(let tree):
                 NewWorktreeSheet(worktree: tree) { branch in
@@ -231,49 +232,13 @@ struct ConnectorView: View {
                         .disabled(model.worktree == nil || model.operation != nil)
                     }
                     .padding(.top, 5)
-                    ForEach(model.worktrees) { tree in
-                        Button { Task { await model.selectWorktree(tree) } } label: {
-                            let kind = tree.id == model.primaryWorktreeID ? "主工作树" : "链接工作树"
-                            sidebarRow(tree.name, subtitle: "\(kind) · \(tree.branch ?? "分离的 HEAD")",
-                                       icon: "arrow.triangle.branch", selected: model.worktree?.id == tree.id)
+                    ForEach(model.worktreeGroups) { group in
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(group.name).font(.caption.weight(.semibold)).lineLimit(1)
+                                .help(group.root.path)
+                                .padding(.horizontal, 6).padding(.top, 3)
+                            ForEach(group.worktrees) { tree in worktreeRow(tree, root: group.root) }
                         }
-                        .buttonStyle(.plain)
-                        .help(tree.url.path)
-                        .contextMenu {
-                            Button("移除并停止追踪", systemImage: "minus.circle") {
-                                Task { await model.stopTrackingWorktree(tree) }
-                            }
-                            .disabled(model.operation != nil || sheet != nil)
-                        }
-                        .disabled(model.operation != nil)
-                    }
-
-                    Text("Codex 会话").font(.caption.weight(.semibold)).foregroundStyle(.secondary).padding(.top, 12)
-                    if let issue = model.sessionsProblem {
-                        Text(issue).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    } else if model.sessions.isEmpty {
-                        Text(model.worktree == nil ? "未选择工作树" : "当前工作树没有已保存的会话")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                    ForEach(model.sessions) { chat in
-                        HStack(spacing: 2) {
-                            Button { Task { await model.selectSession(chat) } } label: {
-                                sidebarRow(chat.title, subtitle: chat.updatedAt?.formatted(date: .abbreviated, time: .shortened), icon: "bubble.left", selected: model.session?.id == chat.id)
-                            }
-                            .buttonStyle(.plain)
-                            .help(chat.title)
-                            .contextMenu {
-                                Button("在 Codex 打开") { model.open(chat) }
-                                Button("修改标题…") { sheet = .rename(chat) }
-                            }
-                            if model.session?.id == chat.id {
-                                Button { sheet = .rename(chat) } label: { Image(systemName: "pencil") }
-                                    .buttonStyle(.borderless)
-                                    .accessibilityLabel("修改会话标题")
-                                    .help("修改会话标题")
-                            }
-                        }
-                        .disabled(model.operation != nil)
                     }
                 }
                 .padding(.trailing, 1)
@@ -405,13 +370,11 @@ struct ConnectorView: View {
         readingCodexWorktrees = true
         defer { readingCodexWorktrees = false }
         do {
-            let trees = try await model.codex.codexWorktrees()
-            if trees.count == 1, let tree = trees.first {
-                try await model.openRepository(at: tree.url, rememberAccess: false)
-            } else if trees.isEmpty {
-                model.notice = "没有找到 Codex 正在追踪的工作树。"
+            let projects = try await model.codex.codexWorktreeProjects()
+            if projects.isEmpty {
+                model.notice = "没有找到关联工作树的本机 Codex 项目。"
             } else {
-                sheet = .codexWorktrees(trees)
+                sheet = .codexWorktrees(projects)
             }
         } catch { model.problem = error.localizedDescription }
     }
@@ -616,6 +579,74 @@ struct ConnectorView: View {
             Button("已发消息，重新检查") { Task { await model.refresh(force: false, recheckLocal: true) } }
         case .none:
             EmptyView()
+        }
+    }
+
+    private func worktreeRow(_ tree: CodexWorktree, root: URL) -> some View {
+        let selected = model.worktree?.id == tree.id
+        let expanded = selected && collapsedWorktreeID != tree.id
+        let linkedLabel = tree.branch == nil ? "链接工作树 · \(tree.url.deletingLastPathComponent().lastPathComponent)" : "链接工作树"
+        return VStack(alignment: .leading, spacing: 4) {
+            Button {
+                if selected {
+                    collapsedWorktreeID = expanded ? tree.id : nil
+                } else {
+                    collapsedWorktreeID = nil
+                    Task { await model.selectWorktree(tree) }
+                }
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                        .font(.caption2).foregroundStyle(.secondary).frame(width: 12)
+                    sidebarRow(tree.branch ?? tree.name, subtitle: tree.id == root.path ? "主工作树" : linkedLabel,
+                               icon: "arrow.triangle.branch", selected: selected)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(tree.url.path)
+            .accessibilityValue(expanded ? "会话已展开" : "会话已收起")
+            .contextMenu {
+                Button("移除并停止追踪", systemImage: "minus.circle") {
+                    Task { await model.stopTrackingWorktree(tree) }
+                }
+                .disabled(model.operation != nil || sheet != nil)
+            }
+            .disabled(model.operation != nil)
+
+            if expanded { nestedSessions.padding(.leading, 25).padding(.bottom, 4) }
+        }
+    }
+
+    private var nestedSessions: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            if let issue = model.sessionsProblem {
+                Text(issue).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            } else if model.sessions.isEmpty {
+                Text(model.checkingLinks ? "正在读取会话…" : "暂无会话")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            ForEach(model.sessions) { chat in
+                HStack(spacing: 2) {
+                    Button { Task { await model.selectSession(chat) } } label: {
+                        sidebarRow(chat.title, subtitle: chat.updatedAt?.formatted(date: .abbreviated, time: .shortened),
+                                   icon: "bubble.left", selected: model.session?.id == chat.id)
+                    }
+                    .buttonStyle(.plain)
+                    .help(chat.title)
+                    .contextMenu {
+                        Button("在 Codex 打开") { model.open(chat) }
+                        Button("修改标题…") { sheet = .rename(chat) }
+                    }
+                    if model.session?.id == chat.id {
+                        Button { sheet = .rename(chat) } label: { Image(systemName: "pencil") }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("修改会话标题")
+                            .help("修改会话标题")
+                    }
+                }
+                .disabled(model.operation != nil)
+            }
         }
     }
 

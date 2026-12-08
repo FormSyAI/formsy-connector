@@ -4,51 +4,55 @@ import SwiftUI
 
 @MainActor
 struct CodexWorktreesSheet: View {
-    let worktrees: [CodexWorktree]
-    let open: (CodexWorktree) async throws -> Void
+    let projects: [CodexWorktreeProject]
+    let add: ([CodexWorktreeProject]) async -> Void
 
     @Environment(\.dismiss) private var dismiss
     @ConnectorState private var opening = false
-    @ConnectorState private var problem: String?
+    @ConnectorState private var selected: Set<String> = []
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Codex 工作树").font(.title2.weight(.semibold))
+            Text("导入 Codex 项目").font(.title2.weight(.semibold))
             ScrollView {
-                VStack(alignment: .leading, spacing: 5) {
-                    ForEach(worktrees) { tree in
-                        Button {
-                            Task {
-                                opening = true
-                                defer { opening = false }
-                                do {
-                                    try await open(tree)
-                                    dismiss()
-                                } catch { problem = error.localizedDescription }
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(projects) { project in
+                        Toggle(isOn: Binding(get: { selected.contains(project.id) }, set: { checked in
+                            if checked { selected.insert(project.id) } else { selected.remove(project.id) }
+                        })) {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(project.name).font(.callout.weight(.semibold))
+                                    Text(project.root.path).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                }
+                                Spacer()
+                                Text("\(project.worktrees.count) 棵工作树").font(.caption).foregroundStyle(.secondary)
                             }
-                        } label: {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(tree.name).font(.callout.weight(.semibold))
-                                Text(tree.url.path).font(.caption).foregroundStyle(.secondary)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(8)
-                            .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
+                        .toggleStyle(.checkbox)
                     }
                 }
             }
             .frame(maxHeight: 360)
-            if let problem { Text(problem).font(.callout).foregroundStyle(.red) }
             HStack {
                 Spacer()
-                Button("关闭", role: .cancel) { dismiss() }
+                Button("取消", role: .cancel) { dismiss() }
+                Button("加入选中的项目") {
+                    Task {
+                        opening = true
+                        defer { opening = false }
+                        await add(projects.filter { selected.contains($0.id) })
+                        dismiss()
+                    }
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(selected.isEmpty)
             }
         }
         .padding(20)
         .frame(width: 550)
         .disabled(opening)
+        .interactiveDismissDisabled(opening)
     }
 }
 

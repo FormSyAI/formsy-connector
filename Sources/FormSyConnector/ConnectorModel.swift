@@ -163,11 +163,26 @@ private struct LinkSessionEvidence {
     let webCheckedAt: Date?
 }
 
+struct ConnectorWorktreeGroup: Identifiable, Codable {
+    var id: String { root.path }
+    var name: String
+    let root: URL
+    var worktrees: [CodexWorktree]
+    fileprivate var accessLocation: URL? = nil
+}
+
 @MainActor @Observable
 final class ConnectorModel {
     var settings = ConnectorSettings()
-    var worktrees: [CodexWorktree] = []
-    private(set) var primaryWorktreeID: String?
+    private var repositoryGroups: [ConnectorWorktreeGroup] = []
+    var worktreeGroups: [ConnectorWorktreeGroup] {
+        repositoryGroups.compactMap { group in
+            var visible = group
+            visible.worktrees = group.worktrees.filter { !untrackedWorktreeIDs.contains($0.id) }
+            return visible.worktrees.isEmpty ? nil : visible
+        }
+    }
+    var worktrees: [CodexWorktree] { worktreeGroups.flatMap(\.worktrees) }
     var worktree: CodexWorktree?
     var loadingWorkspace = false
     var sessions: [CodexSession] = []
@@ -201,6 +216,10 @@ final class ConnectorModel {
     private var nextCaptureAttempt: ContinuousClock.Instant?
 
     init(arguments: [String]) {
+        if let data = ConnectorSettings.defaults.data(forKey: "repositoryWorktreeGroups"),
+           let saved = try? JSONDecoder().decode([ConnectorWorktreeGroup].self, from: data) {
+            repositoryGroups = saved
+        }
         settings.applyArguments(arguments)
         if !settings.legacyTraceConnectionID.isEmpty, !settings.worktreePath.isEmpty {
             let path = URL(fileURLWithPath: settings.worktreePath).resolvingSymlinksInPath().standardizedFileURL.path
@@ -246,34 +265,85 @@ final class ConnectorModel {
         repositoryAccess.restore(url)
         let candidates = try await codex.worktrees(in: url)
         guard let primary = candidates.first else { throw ConnectorError.message("没有找到可用的 Git 工作树。") }
-        let canonical = url.resolvingSymlinksInPath().standardizedFileURL.path
-        let selected = candidates.first { $0.id == canonical }
+        let location = url.resolvingSymlinksInPath().standardizedFileURL
+        let selected = candidates.first { $0.id == location.path }
         if rememberAccess { repositoryAccess.remember(url) }
-        if primaryWorktreeID != primary.id || settings.repositoryPath.isEmpty || selected?.id == primary.id {
-            settings.repositoryPath = url.path
-        }
         if let selected, untrackedWorktreeIDs.remove(selected.id) != nil { saveUntrackedWorktrees() }
-        updateWorktreeList(candidates)
-        await selectWorktree(selected ?? worktrees.first)
+        let existing = repositoryGroups.first { $0.id == primary.id }
+        let accessLocation = rememberAccess && primary.id == location.path ? location : existing?.accessLocation ?? location
+        let project = ConnectorWorktreeGroup(name: existing?.name ?? primary.name, root: primary.url,
+                                             worktrees: candidates, accessLocation: accessLocation)
+        storeWorktreeGroup(project)
+        saveWorktreeGroups()
+        let visible = candidates.first { !untrackedWorktreeIDs.contains($0.id) }
+        await selectWorktree(selected ?? visible ?? worktree ?? worktrees.first)
     }
 
     func loadWorkspace() async {
-        guard !settings.repositoryPath.isEmpty else { return }
+        let requestedWorktree = settings.worktreePath
+        if let selected = worktrees.first(where: { $0.id == requestedWorktree }) {
+            await selectWorktree(selected)
+            return
+        }
+        guard !settings.repositoryPath.isEmpty else {
+            if let first = worktrees.first { await selectWorktree(first) }
+            return
+        }
         loadingWorkspace = true
         defer { loadingWorkspace = false }
+        let selection = selectionRevision
         do {
             let location = URL(fileURLWithPath: settings.repositoryPath, isDirectory: true)
-            repositoryAccess.restore(location)
-            let candidates = try await codex.worktrees(in: location)
-            updateWorktreeList(candidates)
-            await selectWorktree(worktrees.first { $0.id == settings.worktreePath } ?? worktrees.first)
+                .resolvingSymlinksInPath().standardizedFileURL
+            if !repositoryGroups.contains(where: { group in
+                group.root.path == location.path || group.accessLocation?.path == location.path ||
+                    group.worktrees.contains { $0.id == location.path }
+            }) {
+                repositoryAccess.restore(location)
+                let candidates = try await codex.worktrees(in: location)
+                if let primary = candidates.first {
+                    storeWorktreeGroup(.init(name: primary.name, root: primary.url, worktrees: candidates, accessLocation: location))
+                    saveWorktreeGroups()
+                }
+            }
         } catch is CancellationError {
+            return
         } catch { problem = error.localizedDescription }
+        guard selectionRevision == selection, !Task.isCancelled else { return }
+        await selectWorktree(worktrees.first { $0.id == requestedWorktree } ?? worktrees.first)
     }
 
-    private func updateWorktreeList(_ candidates: [CodexWorktree]) {
-        primaryWorktreeID = candidates.first?.id
-        worktrees = candidates.filter { !untrackedWorktreeIDs.contains($0.id) }
+    func importCodexProjects(_ projects: [CodexWorktreeProject]) async {
+        for project in projects where !project.worktrees.isEmpty {
+            var group = repositoryGroups.first { $0.id == project.root.path }
+                ?? ConnectorWorktreeGroup(name: project.name, root: project.root, worktrees: [])
+            group.name = project.name
+            for tree in project.worktrees {
+                if let index = group.worktrees.firstIndex(where: { $0.id == tree.id }) {
+                    let previous = group.worktrees[index]
+                    group.worktrees[index] = .init(url: tree.url, name: tree.name, branch: tree.branch ?? previous.branch)
+                } else {
+                    group.worktrees.append(tree)
+                }
+            }
+            storeWorktreeGroup(group)
+        }
+        saveWorktreeGroups()
+        if worktree == nil, let first = worktrees.first { await selectWorktree(first) }
+    }
+
+    private func storeWorktreeGroup(_ group: ConnectorWorktreeGroup) {
+        if let index = repositoryGroups.firstIndex(where: { $0.id == group.id }) {
+            repositoryGroups[index] = group
+        } else {
+            repositoryGroups.append(group)
+        }
+    }
+
+    private func saveWorktreeGroups() {
+        if let data = try? JSONEncoder().encode(repositoryGroups) {
+            ConnectorSettings.defaults.set(data, forKey: "repositoryWorktreeGroups")
+        }
     }
 
     private func saveUntrackedWorktrees() {
@@ -284,12 +354,12 @@ final class ConnectorModel {
         guard operation == nil, worktrees.contains(tree) else { return }
         untrackedWorktreeIDs.insert(tree.id)
         saveUntrackedWorktrees()
-        worktrees.removeAll { $0.id == tree.id }
         worktreeEvidence.removeValue(forKey: tree.url)
         sessionEvidence = sessionEvidence.filter { $0.key.worktree != tree.url }
         if worktree?.id == tree.id {
-            if worktrees.isEmpty { settings.repositoryPath = "" }
-            await selectWorktree(worktrees.first)
+            let group = repositoryGroups.first { $0.worktrees.contains { $0.id == tree.id } }
+            let next = group?.worktrees.first { !untrackedWorktreeIDs.contains($0.id) }
+            await selectWorktree(next ?? worktrees.first)
         }
     }
 
@@ -299,6 +369,9 @@ final class ConnectorModel {
         refreshingLinks = false
         checkingLinks = false
         worktree = selected
+        let group = selected.flatMap { tree in repositoryGroups.first { $0.worktrees.contains { $0.id == tree.id } } }
+        let location = group.map { $0.accessLocation ?? $0.root }
+        settings.repositoryPath = location?.path ?? ""
         settings.worktreePath = selected?.url.path ?? ""
         settings.save()
         sessions = []
@@ -308,6 +381,7 @@ final class ConnectorModel {
         lastRead = nil
         stage = .project
         if let selected {
+            if let location { repositoryAccess.restore(location) }
             repositoryAccess.restore(selected.url)
             await refresh(force: false)
         }

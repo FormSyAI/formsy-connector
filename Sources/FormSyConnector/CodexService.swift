@@ -1,11 +1,18 @@
 import Darwin
 import Foundation
 
-struct CodexWorktree: Identifiable, Hashable, Sendable {
+struct CodexWorktree: Identifiable, Hashable, Codable, Sendable {
     var id: String { url.path }
     let url: URL
     let name: String
     let branch: String?
+}
+
+struct CodexWorktreeProject: Identifiable, Sendable {
+    let id: String
+    let name: String
+    let root: URL
+    let worktrees: [CodexWorktree]
 }
 
 struct CodexSession: Identifiable, Hashable, Sendable {
@@ -40,25 +47,79 @@ struct CodexService {
         }
     }
 
-    func codexWorktrees() async throws -> [CodexWorktree] {
+    func codexWorktreeProjects() async throws -> [CodexWorktreeProject] {
         let candidates = try Self.managedWorktrees(in: FormSyService.codexHome.appendingPathComponent("worktrees", isDirectory: true))
-        guard !candidates.isEmpty, executable != nil else { return candidates }
-        do {
-            return try await withServer { server in
-                try candidates.filter { tree in
-                    let result = try server.request("thread/attachmentOwner/list", params: [
-                        "attachmentType": "worktree", "identityKey": tree.id, "archived": false, "limit": 1,
-                    ])
-                    guard let owners = result["data"] as? [[String: Any]] else {
-                        throw CodexServiceError.invalidResponse
+        guard !candidates.isEmpty else { return [] }
+        return try await withServer(experimental: true) { server in
+            let projects = try server.pages("project/list", params: ["sortKey": "position", "limit": 100])
+                .compactMap { row -> (id: String, name: String, roots: Set<String>)? in
+                    guard let id = row["id"] as? String, let name = row["name"] as? String else { return nil }
+                    let roots = (row["roots"] as? [[String: Any]] ?? []).compactMap { root -> String? in
+                        guard let path = root["path"] as? String, path.hasPrefix("/") else { return nil }
+                        return URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL.path
                     }
-                    return !owners.isEmpty
+                    return (id, name, Set(roots))
+                }
+            var owners: [String: [String]] = [:]
+            for tree in candidates {
+                owners[tree.id] = try server.pages("thread/attachmentOwner/list", params: [
+                    "attachmentType": "worktree", "identityKey": tree.id, "archived": false, "limit": 100,
+                ]).compactMap { $0["threadId"] as? String }
+            }
+            let threadIDs = Set(owners.values.flatMap { $0 }).sorted()
+            var membership: [String: String] = [:]
+            for start in stride(from: 0, to: threadIDs.count, by: 100) {
+                let batch = Array(threadIDs[start..<min(start + 100, threadIDs.count)])
+                let rows = try server.pages("thread/list", params: [
+                    "includedThreadIds": batch, "modelProviders": [], "useStateDbOnly": true, "limit": 100,
+                ])
+                for row in rows {
+                    if let thread = row["id"] as? String, let project = row["projectId"] as? String {
+                        membership[thread] = project
+                    }
                 }
             }
-        } catch CodexServiceError.rpc(_, -32601) {
-            // Earlier Codex builds can still discover Git folders in their managed worktree directory.
-            return candidates
+
+            var groups: [String: (position: Int, name: String, root: URL, worktrees: [CodexWorktree])] = [:]
+            for tree in candidates {
+                guard let ownerIDs = owners[tree.id], !ownerIDs.isEmpty else { continue }
+                let root = Self.linkedRepositoryRoot(of: tree) ?? tree.url
+                let reportedProjects = Set(ownerIDs.compactMap { membership[$0] })
+                let assigned = projects.indices.filter { reportedProjects.contains(projects[$0].id) }
+                let matchingRoot = projects.indices.filter { projects[$0].roots.contains(root.path) }
+                let assignedWithRoot = assigned.filter { matchingRoot.contains($0) }
+                let projectIndex = (assigned.count == 1 ? assigned.first : nil)
+                    ?? (assignedWithRoot.count == 1 ? assignedWithRoot.first : nil)
+                    ?? (assigned.isEmpty && matchingRoot.count == 1 ? matchingRoot.first : nil)
+                let project = projectIndex.map { projects[$0] }
+                let name = project?.name ?? "未归入 Codex 项目 · \(root.lastPathComponent)"
+                let id = "\(project?.id ?? "unassigned"):\(root.path)"
+                groups[id, default: (projectIndex ?? projects.count, name, root, [])].worktrees.append(tree)
+            }
+            return groups.sorted { lhs, rhs in
+                if lhs.value.position != rhs.value.position { return lhs.value.position < rhs.value.position }
+                return lhs.key < rhs.key
+            }.map { id, group in
+                CodexWorktreeProject(id: id, name: group.name, root: group.root, worktrees: group.worktrees)
+            }
         }
+    }
+
+    // Read the managed worktree's pointer without accessing the project repository.
+    private static func linkedRepositoryRoot(of tree: CodexWorktree) -> URL? {
+        let marker = tree.url.appendingPathComponent(".git")
+        guard let info = try? marker.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+              info.isRegularFile == true, info.isSymbolicLink != true,
+              let handle = try? FileHandle(forReadingFrom: marker) else { return nil }
+        defer { try? handle.close() }
+        guard let data = try? handle.read(upToCount: 4096), data.count < 4096,
+              let line = String(data: data, encoding: .utf8), line.hasPrefix("gitdir: ") else { return nil }
+        let target = String(line.dropFirst("gitdir: ".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        let gitDirectory = URL(fileURLWithPath: target, isDirectory: true, relativeTo: tree.url).standardizedFileURL
+        let worktrees = gitDirectory.deletingLastPathComponent()
+        let common = worktrees.deletingLastPathComponent()
+        guard worktrees.lastPathComponent == "worktrees", common.lastPathComponent == ".git" else { return nil }
+        return common.deletingLastPathComponent()
     }
 
     private static func managedWorktrees(in root: URL) throws -> [CodexWorktree] {
@@ -168,11 +229,12 @@ struct CodexService {
         return components.url
     }
 
-    private func withServer<Result: Sendable>(_ action: @Sendable @escaping (CodexRPC) throws -> Result) async throws -> Result {
+    private func withServer<Result: Sendable>(experimental: Bool = false,
+                                              _ action: @Sendable @escaping (CodexRPC) throws -> Result) async throws -> Result {
         guard let executable else { throw CodexServiceError.notInstalled }
         let task = Task.detached(priority: .userInitiated) {
             try Task.checkCancellation()
-            return try action(CodexRPC(executable: executable))
+            return try action(CodexRPC(executable: executable, experimental: experimental))
         }
         return try await withTaskCancellationHandler {
             try await task.value
@@ -235,7 +297,7 @@ private final class CodexRPC {
     private var pending = Data()
     private var nextId = 0
 
-    init(executable: URL) throws {
+    init(executable: URL, experimental: Bool) throws {
         process.executableURL = executable
         process.arguments = ["app-server", "--listen", "stdio://"]
         process.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
@@ -252,6 +314,7 @@ private final class CodexRPC {
         do {
             _ = try request("initialize", params: [
                 "clientInfo": ["name": "formsy_connector", "title": "FormSy Connector", "version": "0.1.0"],
+                "capabilities": ["experimentalApi": experimental],
             ])
             try send(["method": "initialized"])
         } catch {
