@@ -193,7 +193,8 @@ struct FormSyService {
         return (origin.isEmpty ? [] : ["--server", origin]) + (allowLoopbackHTTP ? ["--allow-loopback-http"] : [])
     }
 
-    func diagnose(worktree: URL, sessionID: String? = nil, traceConnections: [String: String] = [:]) async -> FormSyDiagnostics {
+    func diagnose(worktree: URL, sessionID: String? = nil, traceConnections: [String: String] = [:],
+                  exactSessionWorktree: Bool = false) async -> FormSyDiagnostics {
         var result = FormSyDiagnostics()
         guard let cli = Self.cli else {
             result.notes.append("未找到 FormSy CLI，可安装 CLI 和 SOP。")
@@ -257,12 +258,12 @@ struct FormSyService {
             result.notes.append("Codex FormSy Development Kit 未就绪。")
         }
         _ = await readLocalDiagnostics(cli, capture: await capture, worktree: worktree, sessionID: sessionID,
-                                       traceConnections: traceConnections, result: &result)
+                                       traceConnections: traceConnections, exactSessionWorktree: exactSessionWorktree, result: &result)
         return result
     }
 
     func refreshLocalDiagnostics(worktree: URL, sessionID: String?, traceConnections: [String: String],
-                                 using verified: FormSyDiagnostics) async -> FormSyDiagnostics? {
+                                 using verified: FormSyDiagnostics, exactSessionWorktree: Bool = false) async -> FormSyDiagnostics? {
         guard let cli = Self.cli else { return nil }
         var result = verified
         result.captureEnabled = nil
@@ -282,7 +283,8 @@ struct FormSyService {
         result.webState = .notChecked
         let capture = await captureObservations(cli, worktree: worktree, sessionID: sessionID)
         guard await readLocalDiagnostics(cli, capture: capture, worktree: worktree, sessionID: sessionID,
-                                         traceConnections: traceConnections, result: &result) else { return nil }
+                                         traceConnections: traceConnections, exactSessionWorktree: exactSessionWorktree,
+                                         result: &result) else { return nil }
         return result
     }
 
@@ -296,7 +298,8 @@ struct FormSyService {
     }
 
     private func readLocalDiagnostics(_ cli: URL, capture: (scoped: JSON, fallback: JSON), worktree: URL, sessionID: String?,
-                                      traceConnections: [String: String], result: inout FormSyDiagnostics) async -> Bool {
+                                      traceConnections: [String: String], exactSessionWorktree: Bool,
+                                      result: inout FormSyDiagnostics) async -> Bool {
         let captureInfo = capture.scoped.isEmpty ? capture.fallback : capture.scoped
         let captureFileExists = FileManager.default.fileExists(atPath: Self.captureConfig.path)
         var captureAvailable = !capture.scoped.isEmpty || !captureFileExists
@@ -329,7 +332,8 @@ struct FormSyService {
                 }
             }
         }
-        if let sessionID, captureAvailable, sessionRow == nil, result.captureEnabled == true, !capture.scoped.isEmpty {
+        if !exactSessionWorktree, let sessionID, captureAvailable, sessionRow == nil,
+           result.captureEnabled == true, !capture.scoped.isEmpty {
             let localStatus = await observation(cli, ["capture", "status"])
             if localStatus.isEmpty { captureAvailable = false }
             sessionRow = Self.pendingRegistration(in: localStatus, source: sessionID, worktree: worktree)
@@ -506,20 +510,9 @@ struct FormSyService {
     func bindSession(worktree: URL, sessionID: String, observedCWD: URL? = nil) async throws {
         guard Self.identifier(sessionID) else { throw FormSyFailure.message("Codex 会话 ID 无效。") }
         let canonical = worktree.resolvingSymlinksInPath().standardizedFileURL.path
-        let status = try Self.document((try await call(["capture", "status"], cwd: worktree)).stdout)
-        let row = (status["session_diagnostics"] as? [String: JSON])?[sessionID]
-        if let row,
-           row["source_session_id"] as? String == sessionID, row["binding_status"] as? String == "bound",
-           row["repository"] as? String == canonical { return }
-        guard status["enabled"] as? Bool == true else { throw FormSyFailure.message("请先开启全局采集。") }
-        if Self.pendingRegistration(in: status, source: sessionID, worktree: worktree) == nil {
-            let discovered = row?["source_session_id"] as? String == sessionID &&
-                row?["binding_status"] as? String == "not_collected" && row?["source_cwd"] as? String == canonical
-            guard row == nil || discovered, observedCWD?.resolvingSymlinksInPath().standardizedFileURL.path == canonical,
-                  let cli = Self.cli else {
-                throw FormSyFailure.message("这条会话尚无可绑定的本地采集登记。请先从选定工作树启动或继续对话并刷新。")
-            }
-            // A worktree-scoped status excludes unbound registrations. Resolve just the selected source.
+        if observedCWD?.resolvingSymlinksInPath().standardizedFileURL.path == canonical {
+            guard let cli = Self.cli else { throw FormSyFailure.message("请先安装 FormSy CLI。") }
+            // The unscoped status scans other worktrees. An observed cwd lets us resolve this exact source directly.
             var environment = Self.environment
             environment["CODEX_THREAD_ID"] = sessionID
             let output = try await Self.runChecked(cli, ["capture", "context", "--repo", canonical],
@@ -534,6 +527,14 @@ struct FormSyService {
                   (context["registration"] as? JSON)?["revision"] as? Int == 0,
                   let count = context["pending_activities"] as? Int, count > 0 else {
                 throw FormSyFailure.message("这条会话还没有可绑定的本地活动。")
+            }
+        } else {
+            let status = try Self.document((try await call(["capture", "status"], cwd: worktree)).stdout)
+            if let row = Self.scopedSession(in: status, source: sessionID, worktree: worktree),
+               row["binding_status"] as? String == "bound", row["repository"] as? String == canonical { return }
+            guard status["enabled"] as? Bool == true else { throw FormSyFailure.message("请先开启全局采集。") }
+            guard Self.pendingRegistration(in: status, source: sessionID, worktree: worktree) != nil else {
+                throw FormSyFailure.message("这条会话尚无可绑定的本地采集登记。请先从选定工作树启动或继续对话并刷新。")
             }
         }
         guard !Task.isCancelled else { throw CancellationError() }

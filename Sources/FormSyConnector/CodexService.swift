@@ -20,6 +20,7 @@ struct CodexSession: Identifiable, Hashable, Sendable {
     let title: String
     let cwd: URL
     let updatedAt: Date?
+    let createdAt: Date?
 }
 
 struct CodexService {
@@ -300,8 +301,11 @@ struct CodexService {
         let name = (row["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let preview = (row["preview"] as? String ?? "").split(whereSeparator: \.isWhitespace).joined(separator: " ")
         let title = name.isEmpty ? (preview.isEmpty ? "未命名会话 · \(id.prefix(8))" : String(preview.prefix(120))) : name
-        let seconds = row["updatedAt"] as? Double ?? row["createdAt"] as? Double
-        return CodexSession(id: id, title: title, cwd: directory(cwd), updatedAt: seconds.map(Date.init(timeIntervalSince1970:)))
+        let created = row["createdAt"] as? Double
+        let updated = row["updatedAt"] as? Double ?? created
+        return CodexSession(id: id, title: title, cwd: directory(cwd),
+                            updatedAt: updated.map(Date.init(timeIntervalSince1970:)),
+                            createdAt: created.map(Date.init(timeIntervalSince1970:)))
     }
 }
 

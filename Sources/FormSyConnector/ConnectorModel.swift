@@ -171,6 +171,31 @@ struct ConnectorWorktreeGroup: Identifiable, Codable {
     fileprivate var accessLocation: URL? = nil
 }
 
+struct PendingCodexChat {
+    enum Match: Equatable {
+        case waiting, expired, ambiguous
+        case found(CodexSession)
+    }
+
+    let worktreeID: String
+    let existingSessionIDs: Set<String>
+    let openedAt: Date
+
+    func hasExpired(at now: Date) -> Bool { now.timeIntervalSince(openedAt) >= 300 }
+
+    func match(_ sessions: [CodexSession], in worktree: CodexWorktree, now: Date) -> Match {
+        guard worktree.id == worktreeID, !hasExpired(at: now) else { return .expired }
+        // The Codex app server reports creation times in whole seconds.
+        let firstSecond = Date(timeIntervalSince1970: openedAt.timeIntervalSince1970.rounded(.down))
+        let candidates = sessions.filter { session in
+            session.cwd.path == worktreeID && !existingSessionIDs.contains(session.id) &&
+                (session.createdAt.map { $0 >= firstSecond } ?? false)
+        }
+        guard let first = candidates.first else { return .waiting }
+        return candidates.count == 1 ? .found(first) : .ambiguous
+    }
+}
+
 @MainActor @Observable
 final class ConnectorModel {
     var settings = ConnectorSettings()
@@ -212,6 +237,9 @@ final class ConnectorModel {
     @ObservationIgnored private let repositoryAccess = RepositoryAccess()
     @ObservationIgnored private var worktreeEvidence: [URL: LinkWorkspaceEvidence] = [:]
     @ObservationIgnored private var sessionEvidence: [LinkSessionKey: LinkSessionEvidence] = [:]
+    @ObservationIgnored private var openingChat: UUID?
+    @ObservationIgnored private var pendingNewChat: PendingCodexChat?
+    @ObservationIgnored private var requiresSessionChoice = false
     private var refreshingLinks = false
     private var nextCaptureAttempt: ContinuousClock.Instant?
 
@@ -365,6 +393,9 @@ final class ConnectorModel {
 
     func selectWorktree(_ selected: CodexWorktree?) async {
         if let selected, untrackedWorktreeIDs.contains(selected.id) { return }
+        openingChat = nil
+        pendingNewChat = nil
+        requiresSessionChoice = false
         selectionRevision = UUID()
         refreshingLinks = false
         checkingLinks = false
@@ -388,7 +419,11 @@ final class ConnectorModel {
     }
 
     func selectSession(_ selected: CodexSession) async {
-        guard let worktree, session?.id != selected.id else { return }
+        guard let worktree else { return }
+        openingChat = nil
+        pendingNewChat = nil
+        requiresSessionChoice = false
+        guard session?.id != selected.id else { return }
         session = selected
         rememberSession(selected.id, in: worktree)
         restoreLinkEvidence()
@@ -415,7 +450,22 @@ final class ConnectorModel {
                 let existingID = session?.id
                 let preferredID = existingID ?? ConnectorSettings.defaults.dictionary(forKey: "selectedSessionByWorktree")?[worktree.url.path] as? String
                 sessions = available
-                session = available.first { $0.id == preferredID } ?? available.first
+                let preferred = available.first { $0.id == preferredID }
+                session = preferred
+                if let pending = pendingNewChat {
+                    switch pending.match(available, in: worktree, now: .now) {
+                    case .waiting: break
+                    case .expired: pendingNewChat = nil
+                    case .ambiguous:
+                        pendingNewChat = nil
+                        requiresSessionChoice = true
+                        notice = "发现多个新会话，请选择要查看的会话。"
+                    case .found(let newChat):
+                        pendingNewChat = nil
+                        session = newChat
+                    }
+                }
+                if session == nil, pendingNewChat == nil, !requiresSessionChoice { session = available.first }
                 if let session { rememberSession(session.id, in: worktree) }
                 if session?.id != existingID { restoreLinkEvidence() }
                 sessionsProblem = nil
@@ -426,6 +476,7 @@ final class ConnectorModel {
         }
         let service = currentSettings.service
         let sessionID = session?.id
+        let exactSessionWorktree = session?.cwd == worktree.url
         let key = LinkSessionKey(worktree: worktree.url, source: sessionID)
         let stamp = LinkWorkspaceStamp(worktree: worktree.url, server: currentSettings.server)
         let observedFiles = localSessionFiles(sessionID)
@@ -449,7 +500,8 @@ final class ConnectorModel {
         var checkedWorkspace = false
         if !force, let base, !recheckLocal || base.diagnostics.projectVerified {
             if let observed = await service.refreshLocalDiagnostics(worktree: worktree.url, sessionID: sessionID,
-                        traceConnections: currentSettings.traceConnections, using: base.diagnostics) {
+                        traceConnections: currentSettings.traceConnections, using: base.diagnostics,
+                        exactSessionWorktree: exactSessionWorktree) {
                 diagnostics = observed
             } else if let previous, previous.files == observedFiles, previous.diagnostics.gitReceipt != nil,
                       ["pending", "unavailable"].contains(previous.diagnostics.serverIngested) {
@@ -460,7 +512,8 @@ final class ConnectorModel {
             checkedWorkspace = true
             checkingLinks = true
             diagnostics = await service.diagnose(worktree: worktree.url, sessionID: sessionID,
-                                                 traceConnections: currentSettings.traceConnections)
+                                                 traceConnections: currentSettings.traceConnections,
+                                                 exactSessionWorktree: exactSessionWorktree)
         }
         guard var diagnostics, selectionRevision == revision, settings == currentSettings, !Task.isCancelled else { return }
         if let legacy = legacyTraceScope, legacy.worktree == worktree.url.path, legacy.server == currentSettings.server,
@@ -478,7 +531,8 @@ final class ConnectorModel {
                 settings.save()
                 currentSettings = settings
                 diagnostics = await service.diagnose(worktree: worktree.url, sessionID: sessionID,
-                                                     traceConnections: currentSettings.traceConnections)
+                                                     traceConnections: currentSettings.traceConnections,
+                                                     exactSessionWorktree: exactSessionWorktree)
             }
             guard selectionRevision == revision, settings == currentSettings, !Task.isCancelled else { return }
             legacyTraceScope = nil
@@ -493,7 +547,8 @@ final class ConnectorModel {
                 do {
                     try await service.bindSession(worktree: worktree.url, sessionID: chat.id, observedCWD: chat.cwd)
                     if let rebound = await service.refreshLocalDiagnostics(worktree: worktree.url, sessionID: chat.id,
-                            traceConnections: currentSettings.traceConnections, using: diagnostics) { diagnostics = rebound }
+                            traceConnections: currentSettings.traceConnections, using: diagnostics,
+                            exactSessionWorktree: exactSessionWorktree) { diagnostics = rebound }
                 } catch {
                     diagnostics.sessionBindingProblem = error.localizedDescription
                 }
@@ -559,7 +614,8 @@ final class ConnectorModel {
 
     func refreshObservedLinks(reloadSessions: Bool = false) async {
         guard !refreshingLinks, operation == nil, worktree != nil else { return }
-        await refresh(reloadSessions: reloadSessions || session == nil, force: false)
+        if pendingNewChat?.hasExpired(at: .now) == true { pendingNewChat = nil }
+        await refresh(reloadSessions: reloadSessions || session == nil || pendingNewChat != nil, force: false)
     }
 
     func recoverCaptureAutomatically() async {
@@ -750,10 +806,25 @@ final class ConnectorModel {
     }
 
     func openNewChat() {
-        guard let worktree, let url = codex.newChatURL(in: worktree.url) else { return }
-        if NSWorkspace.shared.open(url) {
-            notice = "已在 Codex 打开工作树。发送第一条消息后，这里会自动检查采集和绑定状态。"
-        } else { problem = "系统无法打开 Codex。请先安装 ChatGPT 桌面应用并打开 Codex。" }
+        guard openingChat == nil, let worktree, let url = codex.newChatURL(in: worktree.url) else { return }
+        let request = UUID()
+        openingChat = request
+        pendingNewChat = nil
+        requiresSessionChoice = false
+        Task {
+            let baseline = try? await codex.sessions(in: worktree.url)
+            guard openingChat == request else { return }
+            openingChat = nil
+            let pending = baseline.map {
+                PendingCodexChat(worktreeID: worktree.id, existingSessionIDs: Set($0.map(\.id)), openedAt: .now)
+            }
+            if NSWorkspace.shared.open(url) {
+                pendingNewChat = pending
+                notice = pendingNewChat == nil
+                    ? "已在 Codex 打开工作树。发送第一条消息后，可回到这里选择新会话。"
+                    : "已在 Codex 打开工作树。发送第一条消息后，这里会自动检查采集和绑定状态。"
+            } else { problem = "系统无法打开 Codex。请先安装 ChatGPT 桌面应用并打开 Codex。" }
+        }
     }
 
     func open(_ selected: CodexSession) {

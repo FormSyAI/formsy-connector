@@ -515,7 +515,8 @@ struct ConnectorView: View {
                         } else {
                             Button("查看匹配项目…") { sheet = .project }
                         }
-                    } else if info.sessionBindingState == "awaiting_binding", let tree = model.worktree,
+                    } else if info.sessionBindingState == "awaiting_binding" || info.sessionBindingProblem != nil,
+                              let tree = model.worktree,
                               let chat = model.session, !model.checkingLinks {
                         if let problem = info.sessionBindingProblem {
                             Text(problem).font(.caption).foregroundStyle(.secondary)
