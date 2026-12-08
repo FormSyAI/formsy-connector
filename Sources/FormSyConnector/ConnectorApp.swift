@@ -150,6 +150,13 @@ struct ConnectorView: View {
         }
         .task(id: model.settings.server) { await model.refreshAccount() }
         .task { await model.checkUpdates() }
+        .task {
+            while !Task.isCancelled {
+                await model.recoverCaptureAutomatically()
+                do { try await Task.sleep(for: .seconds(15)) }
+                catch { return }
+            }
+        }
         .task(id: phase) {
             guard phase == .active else { return }
             while !Task.isCancelled {
@@ -325,7 +332,7 @@ struct ConnectorView: View {
             if model.worktree != nil {
                 Button { Task { await model.reconnect() } } label: { Label("重新连接", systemImage: "arrow.clockwise.circle") }
                     .help("恢复本机监听并继续检查所选会话，优先沿用已有回执")
-                    .disabled(model.operation != nil)
+                    .disabled(model.operation != nil || model.recoveringCapture)
             }
             Button { Task { await model.refresh() } } label: { Label("刷新", systemImage: "arrow.clockwise") }
                 .keyboardShortcut("r")
@@ -521,7 +528,7 @@ struct ConnectorView: View {
         case .resume:
             Button("开启全局采集") { Task { await model.setCapture(true) } }
         case .reconnect:
-            Button("重新连接") { Task { await model.reconnect() } }
+            Button("重新连接") { Task { await model.reconnect() } }.disabled(model.recoveringCapture)
         case .newChat:
             Button("新建 Codex 对话") { model.openNewChat() }
         case .continueChat:

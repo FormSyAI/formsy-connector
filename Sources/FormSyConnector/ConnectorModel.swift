@@ -104,7 +104,7 @@ private struct LinkWorkspaceStamp: Equatable {
         return config["disabled"] as? Bool != true && config["mode"] as? String == "global_local"
     }
 
-    static func captureWorkerPID() -> Int32? {
+    static func captureWorkerPID(confirmHeartbeat: Bool = false) -> Int32? {
         guard let config = try? FormSyService.document(Data(contentsOf: captureConfiguration)),
               config["disabled"] as? Bool != true, let root = config["runtime_root"] as? String, root.hasPrefix("/"),
               let file = try? FileHandle(forReadingFrom: URL(fileURLWithPath: root).appendingPathComponent("status.json")) else { return nil }
@@ -112,6 +112,14 @@ private struct LinkWorkspaceStamp: Equatable {
         guard let bytes = try? file.read(upToCount: 4 * 1024 * 1024),
               let status = try? FormSyService.document(bytes), let pid = status["pid"] as? Int32,
               pid > 1, status["worker_phase"] as? String != "interrupted", kill(pid, 0) == 0 else { return nil }
+        if confirmHeartbeat, status["worker_phase"] as? String != "cycle_complete" { return nil }
+        if let value = status["updated_at"] as? String {
+            guard let time = (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(value))
+                    ?? (try? Date.ISO8601FormatStyle().parse(value)),
+                  (0...120).contains(Date().timeIntervalSince(time)) else { return nil }
+        } else if confirmHeartbeat {
+            return nil
+        }
         return pid
     }
 
@@ -172,6 +180,7 @@ final class ConnectorModel {
     var sessionsProblem: String?
     var lastRead: Date?
     var checkingLinks = false
+    private(set) var recoveringCapture = false
     var updateStatus = DailyUpdates.status
     var updateResult = ConnectorSettings.defaults.string(forKey: "lastDailyResult")
     var componentUpdateAvailable = false
@@ -186,6 +195,7 @@ final class ConnectorModel {
     @ObservationIgnored private var worktreeEvidence: [URL: LinkWorkspaceEvidence] = [:]
     @ObservationIgnored private var sessionEvidence: [LinkSessionKey: LinkSessionEvidence] = [:]
     private var refreshingLinks = false
+    private var nextCaptureAttempt: ContinuousClock.Instant?
 
     init(arguments: [String]) {
         settings.applyArguments(arguments)
@@ -433,30 +443,54 @@ final class ConnectorModel {
         await refresh(reloadSessions: reloadSessions || session == nil, force: false)
     }
 
+    func recoverCaptureAutomatically() async {
+        guard operation == nil else { return }
+        if (try? await recoverCapture(automatic: true)) == true, operation == nil {
+            notice = "本机监听已自动恢复。"
+            await refreshObservedLinks()
+        }
+    }
+
+    private func recoverCapture(automatic: Bool) async throws -> Bool {
+        guard !recoveringCapture, !Task.isCancelled, LinkWorkspaceStamp.captureIsEnabled,
+              LinkWorkspaceStamp.captureWorkerPID() == nil, FormSyService.cli != nil else { return false }
+        if automatic, let nextCaptureAttempt, ContinuousClock.now < nextCaptureAttempt { return false }
+        recoveringCapture = true
+        defer {
+            recoveringCapture = false
+            nextCaptureAttempt = .now + .seconds(45)
+        }
+        _ = try await settings.service.call(["capture", "start"], cwd: worktree?.url ?? FormSyService.home, timeout: 15)
+        for _ in 0..<16 {
+            guard LinkWorkspaceStamp.captureIsEnabled else { return false }
+            if LinkWorkspaceStamp.captureWorkerPID(confirmHeartbeat: true) != nil { return true }
+            try await Task.sleep(for: .milliseconds(500))
+        }
+        return false
+    }
+
     func reconnect() async {
-        guard let worktree else { return }
-        let service = settings.service
+        guard let worktree, !recoveringCapture else { return }
         await perform("正在重新连接", refreshAfter: false) {
-            let startingCapture = LinkWorkspaceStamp.captureIsEnabled && LinkWorkspaceStamp.captureWorkerPID() == nil
+            var restoredCapture = false
             var startError: Error?
-            if startingCapture {
-                do { _ = try await service.call(["capture", "start"], cwd: worktree.url, timeout: 15) }
-                catch { startError = error }
-            }
+            do { restoredCapture = try await recoverCapture(automatic: false) }
+            catch { startError = error }
             guard self.worktree == worktree else { throw CancellationError() }
             await refresh(force: startError != nil, recheckLocal: true)
             guard self.worktree == worktree else { throw CancellationError() }
-            if startError == nil, !startingCapture, captureAction == .reconnect ||
+            if startError == nil, !restoredCapture, captureAction == .reconnect ||
                 (snapshot?.projectVerified == true && session != nil && snapshot?.sessionBindingState == "not_checked") {
                 await refresh(reloadSessions: false)
                 guard self.worktree == worktree else { throw CancellationError() }
             }
             if snapshot?.captureEnabled == true, snapshot?.workerState != "running" {
                 if let startError { throw FormSyFailure.message("本机监听未能恢复。\(startError.localizedDescription)") }
-                return startingCapture ? "已启动本机监听，应用会自动确认状态。" : "本机监听状态待确认，请查看 Codex → 本机。"
+                return restoredCapture ? "本机监听已恢复，正在等待会话状态更新。" : "本机监听状态待确认，Connector 会继续检查。"
             }
-            if session == nil, snapshot?.projectVerified == true { return "项目已连接。请从当前工作树新建 Codex 对话。" }
             if snapshot?.serverIngested == "ingested", snapshot?.workerState == "running" { return "本机监听正在运行，已恢复会话及入库回执。" }
+            if restoredCapture { return "本机监听已恢复，Connector 会继续检查会话链路。" }
+            if session == nil, snapshot?.projectVerified == true { return "项目已连接。请从当前工作树新建 Codex 对话。" }
             if captureAction == .continueChat { return "本机监听正在运行。请继续所选 Codex 对话。" }
             return "已重新检查。请按节点详情处理下一步。"
         }
@@ -646,6 +680,9 @@ final class ConnectorModel {
     }
 
     func link(_ item: LinkStage) -> LinkStatus {
+        if item == .capture, recoveringCapture {
+            return .init(label: "正在恢复监听", detail: "正在启动本机监听并等待新的采集心跳", tone: .neutral)
+        }
         guard let data = snapshot else {
             return LinkStatus(label: "待检查", detail: "选择工作树后读取实际状态", tone: .neutral)
         }
@@ -660,7 +697,7 @@ final class ConnectorModel {
                 }
                 return .init(label: "已暂停", detail: "开启全局采集后会自动检查新活动", tone: .warning)
             case .reconnect:
-                return .init(label: "监听待恢复", detail: "使用「重新连接」检查并恢复本机监听", tone: .warning)
+                return .init(label: "监听待恢复", detail: "Connector 会自动重试，也可点「重新连接」立即重试", tone: .warning)
             case .newChat:
                 return .init(label: "暂无会话", detail: "从当前工作树新建 Codex 对话并发送第一条消息", tone: .neutral)
             case .continueChat:
