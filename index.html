@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>FormSy Connector · 连接诊断</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="demo.js" defer></script>
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="工作空间">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+        <span class="brand-copy"><strong>FormSy</strong><small>Connector</small></span>
+      </div>
+      <div class="workspace-label">工作树</div>
+      <button class="workspace-item is-selected" type="button" data-worktree="main" aria-pressed="true">
+        <span class="repo-symbol icon" data-icon="branch" aria-hidden="true"></span>
+        <span class="workspace-copy"><strong>formsy-connector</strong><small>FormSyAI / main</small></span>
+      </button>
+      <button class="workspace-item" type="button" data-worktree="review" aria-pressed="false">
+        <span class="repo-symbol icon" data-icon="branch" aria-hidden="true"></span>
+        <span class="workspace-copy"><strong>connector-review</strong><small>FormSyAI / review</small></span>
+      </button>
+      <div class="sidebar-footer">
+        <div class="machine">
+          <span class="machine-icon icon" data-icon="monitor" aria-hidden="true"></span>
+          <span class="machine-copy"><strong>本机</strong><small id="machine-status">全局采集运行中</small></span>
+        </div>
+        <p class="sidebar-note">交互演示 · 示例数据</p>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div class="breadcrumb" aria-label="当前位置"><span>工作空间</span><span aria-hidden="true">/</span><strong>连接诊断</strong></div>
+        <div class="top-actions">
+          <button class="button ghost" id="login" type="button"><span class="icon" data-icon="user" aria-hidden="true"></span><span id="login-label">登录 FormSy</span></button>
+        </div>
+      </header>
+
+      <div class="content">
+        <section class="hero" aria-labelledby="page-title">
+          <div class="hero-copy">
+            <h1 id="page-title">连接诊断</h1>
+            <p class="hero-description" id="hero-description"></p>
+            <div class="hero-actions">
+              <button class="button primary" id="new-chat" type="button"><span class="icon" data-icon="plus" aria-hidden="true"></span>新建 Codex 对话</button>
+              <button class="button secondary" id="upload" type="button"><span class="icon" data-icon="upload" aria-hidden="true"></span>上传已有采集</button>
+            </div>
+          </div>
+          <div class="hero-visual" aria-label="链路概览"><div class="mini-chain" id="mini-chain"></div></div>
+        </section>
+
+        <section class="capture-bar" aria-labelledby="capture-title">
+          <div class="capture-icon icon" data-icon="pulse" aria-hidden="true"></div>
+          <div class="capture-copy">
+            <h2 id="capture-title">全局自动采集</h2>
+            <p>统一采集本机 Codex 会话。暂停后，已有活动仍可上传。</p>
+          </div>
+          <span class="capture-status status badge tone-good" id="capture-status">运行中</span>
+          <button class="switch" id="capture-switch" type="button" role="switch" aria-checked="true" aria-labelledby="capture-title"><span></span></button>
+        </section>
+
+        <div class="dashboard-grid">
+          <section class="panel chain-panel" aria-labelledby="chain-title">
+            <header class="panel-heading">
+              <div class="panel-title"><h2 id="chain-title">连接链路</h2><p id="chain-summary"></p></div>
+              <label class="select-box"><span class="sr-only">选择会话</span><select id="session-select" aria-label="选择会话"></select></label>
+            </header>
+            <ol class="chain-list" id="chain-list"></ol>
+          </section>
+
+          <section class="panel detail-panel" aria-labelledby="detail-title">
+            <header class="panel-heading"><div class="panel-title"><h2 id="detail-title">节点详情</h2></div></header>
+            <div id="detail"></div>
+          </section>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <dialog class="dialog" id="dialog" aria-labelledby="dialog-title">
+    <div class="dialog-header"><h2 id="dialog-title"></h2><button class="icon-button" id="close-dialog" type="button" aria-label="关闭">×</button></div>
+    <div class="dialog-content" id="dialog-content"></div>
+    <div class="dialog-actions" id="dialog-actions"></div>
+  </dialog>
+  <div class="toast" id="toast" role="status" hidden></div>
+</body>
+</html>

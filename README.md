@@ -1,1 +1,38 @@
 # formsy-connector
+
+FormSy Connector 是 macOS 原生应用。选择本地 Git 仓库后，应用按工作树列出 Codex 会话，并检查本地采集、项目绑定、上传授权、Git 回执、Server 入库和 Web 可见性。
+
+## 构建和启动
+
+需要 macOS 14 或更新版本。使用 Xcode 或 macOS 命令行工具构建。
+
+```sh
+./scripts/build-app.sh
+open "$HOME/Applications/FormSy Connector.app"
+```
+
+在应用中选择 Git 仓库。如果 linked worktree 的共享 `.git` 位于受 macOS 保护的目录，可先在选择器中选中原仓库，再从列表选择 linked worktree。点击会话旁的铅笔可修改 Codex 保存的标题。新建对话会在 Codex 打开所选工作树。发送消息后刷新连接状态。
+
+## 安装和更新
+
+- 「组件状态」检测 Codex、FormSy CLI 和 SOP。可从 FormSyAI 的 CLI 和 SOP 上游构建并本地部署。上游仓库使用系统 Git 的现有授权，构建需要 Python 3.11 或更新版本。
+- 左下角显示当前 FormSy Server 核验过的账号。检测到组件或 Connector 应用有新版本时，账号上方才出现相应的下载更新按钮。
+- 「设置与每日更新」通过 macOS 后台项目注册每天 08:00 自动检查。系统要求批准后台运行时，应用会显示对应状态。
+- 全局采集设置适用于本机。上传时单独选择会话活动和已验证的私有 Trace 连接。如果代码和 Trace 分别存放，在「设置与每日更新」填入项目的私有 Trace 连接 ID，再选择要补传的消息。首次上传时，CLI 会要求用户同时确认该会话后续活动的授权范围。
+
+应用更新读取本仓库的稳定 GitHub Release。发布包使用 `FormSy-Connector-macOS-arm64.zip`、`FormSy-Connector-macOS-x86_64.zip` 或 `FormSy-Connector-macOS-universal.zip`，归档顶层为 `FormSy Connector.app`。同时发布同名 `.zip.sha256` 可让 GitHub API 限流时仍能校验下载。应用在替换前检查归档摘要、包身份、版本和签名，启动失败时恢复之前的应用包。
+
+## 本地联调
+
+在「设置与每日更新」填入本机 FormSy Server 与 Web 的地址，例如 `http://127.0.0.1:18741` 和 `http://127.0.0.1:18742`。本地 CLI 授权和采集测试可以使用独立配置。
+
+```sh
+open -a "$HOME/Applications/FormSy Connector.app" \
+  --env "FORMSY_CONFIG_DIR=$fixture/cli" \
+  --env "FORMSY_CAPTURE_CONFIG=$fixture/capture/capture.json" \
+  --env "CODEX_HOME=$fixture/codex" \
+  --args --worktree "$fixture/test-worktree" \
+  --server http://127.0.0.1:18741 --web http://127.0.0.1:18742
+```
+
+其中 `$fixture` 是本次测试环境的私有状态目录。原先的 `index.html` 保留为交互原型。

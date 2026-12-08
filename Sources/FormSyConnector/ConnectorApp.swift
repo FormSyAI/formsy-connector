@@ -1,0 +1,517 @@
+import AppKit
+import SwiftUI
+
+// Use the SwiftUI property wrapper on CLT builds that lack the SwiftUI State macro plugin.
+typealias ConnectorState<Value> = SwiftUI.State<Value>
+
+@main
+enum ConnectorEntry {
+    @MainActor static func main() {
+        if CommandLine.arguments.contains("--scheduled-update") {
+            Task {
+                await DailyUpdates.scheduled()
+                exit(EXIT_SUCCESS)
+            }
+            dispatchMain()
+        }
+        ConnectorApp.main()
+    }
+}
+
+@MainActor
+struct ConnectorApp: App {
+    @ConnectorState private var model = ConnectorModel(arguments: CommandLine.arguments)
+
+    var body: some Scene {
+        WindowGroup("FormSy Connector", id: "connector") {
+            ConnectorView(model: model)
+                .frame(minWidth: 910, minHeight: 640)
+        }
+        .defaultSize(width: 1240, height: 800)
+        .commands {
+            CommandGroup(replacing: .newItem) {
+                Button("打开 Git 仓库…") { Task { await model.chooseRepository() } }
+                    .keyboardShortcut("o")
+            }
+        }
+    }
+}
+
+enum ConnectorSheet: Identifiable {
+    case settings, setup, project, upload, rename(CodexSession)
+
+    var id: String {
+        switch self {
+        case .settings: "settings"
+        case .setup: "setup"
+        case .project: "project"
+        case .upload: "upload"
+        case .rename(let session): "rename:\(session.id)"
+        }
+    }
+}
+
+extension LinkTone {
+    var color: Color {
+        switch self {
+        case .good: Color(red: 0.07, green: 0.51, blue: 0.36)
+        case .warning: Color(red: 0.61, green: 0.35, blue: 0.04)
+        case .neutral: .secondary
+        }
+    }
+}
+
+struct LinkBadge: View {
+    let status: LinkStatus
+
+    var body: some View {
+        Text(status.label)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(status.tone.color)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(status.tone.color.opacity(0.11), in: Capsule())
+            .fixedSize()
+    }
+}
+
+@MainActor
+struct ConnectorView: View {
+    let model: ConnectorModel
+    @ConnectorState private var sheet: ConnectorSheet?
+    @ConnectorState private var didLoadWorkspace = false
+    @Environment(\.scenePhase) private var phase
+
+    var body: some View {
+        HStack(spacing: 0) {
+            sidebar.frame(width: 233)
+            Divider()
+            VStack(spacing: 0) {
+                toolbar
+                Divider()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        hero
+                        if model.loadingWorkspace && model.worktree == nil {
+                            HStack { ProgressView().controlSize(.small); Text("正在读取工作树") }
+                                .padding(14).frame(maxWidth: .infinity, alignment: .leading).connectorCard()
+                        } else if model.worktree == nil {
+                            ContentUnavailableView {
+                                Label("选择一个 Git 仓库", systemImage: "folder.badge.plus")
+                            } description: {
+                                Text("选择后即可查看工作树、Codex 会话和 FormSy 连接状态。")
+                            } actions: {
+                                Button("打开仓库…") { Task { await model.chooseRepository() } }
+                                    .buttonStyle(.borderedProminent)
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 245)
+                            .connectorCard()
+                        } else {
+                            captureBar
+                            if model.snapshot.map({ $0.cliVersion == nil || !$0.sopReady }) == true { missingTools }
+                            HStack(alignment: .top, spacing: 14) {
+                                chain.frame(maxWidth: .infinity)
+                                detail.frame(minWidth: 265, idealWidth: 330, maxWidth: 400)
+                            }
+                        }
+                    }
+                    .padding(22)
+                    .frame(maxWidth: 1400)
+                }
+                statusBar
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .background(Color(nsColor: .windowBackgroundColor))
+        .sheet(item: $sheet) { destination in
+            switch destination {
+            case .settings: SettingsSheet(model: model)
+            case .setup: SetupSheet(model: model)
+            case .project: ProjectSheet(model: model)
+            case .upload: UploadSheet(model: model)
+            case .rename(let session): RenameSheet(model: model, session: session)
+            }
+        }
+        .alert("FormSy Connector", isPresented: Binding(get: { model.problem != nil }, set: { if !$0 { model.problem = nil } })) {
+            Button("好") { model.problem = nil }
+        } message: { Text(model.problem ?? "") }
+        .task {
+            guard !didLoadWorkspace else { return }
+            if CommandLine.arguments.contains("--enable-daily-updates") {
+                do { try DailyUpdates.setEnabled(true) }
+                catch { model.problem = error.localizedDescription }
+            }
+            await model.loadWorkspace()
+            if !Task.isCancelled { didLoadWorkspace = true }
+        }
+        .task(id: model.settings.server) { await model.refreshAccount() }
+        .task { await model.checkUpdates() }
+        .onChange(of: phase) { _, next in
+            if next == .active, model.operation == nil {
+                Task { await model.checkUpdates() }
+                if model.worktree != nil { Task { await model.refresh() } }
+            }
+        }
+    }
+
+    private var sidebar: some View {
+        VStack(alignment: .leading, spacing: 13) {
+            HStack(spacing: 10) {
+                Image(systemName: "point.3.connected.trianglepath.dotted")
+                    .font(.title2.weight(.semibold))
+                    .frame(width: 39, height: 39)
+                    .foregroundStyle(.white)
+                    .background(.blue.gradient, in: RoundedRectangle(cornerRadius: 11))
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("FormSy").font(.headline)
+                    Text("Connector").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .padding(.vertical, 4)
+            Button { Task { await model.chooseRepository() } } label: {
+                Label("打开 Git 仓库…", systemImage: "folder.badge.plus").frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .disabled(model.operation != nil)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("工作树").font(.caption.weight(.semibold)).foregroundStyle(.secondary).padding(.top, 5)
+                    ForEach(model.worktrees) { tree in
+                        Button { Task { await model.selectWorktree(tree) } } label: {
+                            sidebarRow(tree.name, subtitle: tree.branch ?? "分离的 HEAD", icon: "arrow.triangle.branch", selected: model.worktree?.id == tree.id)
+                        }
+                        .buttonStyle(.plain)
+                        .help(tree.url.path)
+                        .disabled(model.operation != nil)
+                    }
+
+                    Text("Codex 会话").font(.caption.weight(.semibold)).foregroundStyle(.secondary).padding(.top, 12)
+                    if let issue = model.sessionsProblem {
+                        Text(issue).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    } else if model.sessions.isEmpty {
+                        Text("当前工作树没有已保存的会话").font(.caption).foregroundStyle(.secondary)
+                    }
+                    ForEach(model.sessions) { chat in
+                        HStack(spacing: 2) {
+                            Button { Task { await model.selectSession(chat) } } label: {
+                                sidebarRow(chat.title, subtitle: chat.updatedAt?.formatted(date: .abbreviated, time: .shortened), icon: "bubble.left", selected: model.session?.id == chat.id)
+                            }
+                            .buttonStyle(.plain)
+                            .help(chat.title)
+                            .contextMenu {
+                                Button("在 Codex 打开") { model.open(chat) }
+                                Button("修改标题…") { sheet = .rename(chat) }
+                            }
+                            if model.session?.id == chat.id {
+                                Button { sheet = .rename(chat) } label: { Image(systemName: "pencil") }
+                                    .buttonStyle(.borderless)
+                                    .accessibilityLabel("修改会话标题")
+                                    .help("修改会话标题")
+                            }
+                        }
+                        .disabled(model.operation != nil)
+                    }
+                }
+                .padding(.trailing, 1)
+            }
+
+            Divider()
+            Button { sheet = .settings } label: {
+                Label("设置与每日更新", systemImage: "gearshape").frame(maxWidth: .infinity, alignment: .leading)
+            }.buttonStyle(.borderless)
+            if model.componentUpdateAvailable {
+                updateRow("CLI 与 SOP 有更新") { Task { await model.applyUpdates(true) } }
+            }
+            if let update = model.applicationUpdate {
+                updateRow("下载 Connector \(update.version)") { Task { await model.updateApplication() } }
+                    .help("下载并验证正式发布包，然后重新打开 Connector")
+            }
+            accountRow
+        }
+        .padding(14)
+        .background(Color(nsColor: .underPageBackgroundColor).opacity(0.36))
+    }
+
+    private func updateRow(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: "arrow.down.circle.fill")
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(Color.accentColor)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 5)
+        }
+        .buttonStyle(.plain)
+        .disabled(model.operation != nil)
+    }
+
+    private var accountRow: some View {
+        Button {
+            if FormSyService.cli == nil { sheet = .setup }
+            else if model.account != nil || (model.settings.server.isEmpty && model.snapshot?.serverOrigin == nil) {
+                sheet = .settings
+            } else { Task { await model.login() } }
+        } label: {
+            HStack(spacing: 8) {
+                if let avatar = model.account?.avatarURL {
+                    AsyncImage(url: avatar) { phase in
+                        if let image = phase.image { image.resizable().scaledToFill() }
+                        else { avatarPlaceholder }
+                    }
+                    .frame(width: 29, height: 29)
+                    .clipShape(Circle())
+                } else { avatarPlaceholder }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(model.account?.login ?? "登录 FormSy").font(.callout.weight(.semibold)).lineLimit(1)
+                    if model.account?.isLoopback == true || model.settings.allowLoopbackHTTP {
+                        Text("本地测试").font(.caption2).foregroundStyle(.secondary)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(model.account?.serverOrigin ?? "登录或选择 FormSy Server")
+        .disabled(model.operation != nil)
+    }
+
+    private var avatarPlaceholder: some View {
+        Image(systemName: "person.crop.circle.fill").font(.system(size: 26)).foregroundStyle(.secondary)
+            .frame(width: 29, height: 29)
+    }
+
+    private func sidebarRow(_ title: String, subtitle: String?, icon: String, selected: Bool) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: icon).foregroundStyle(selected ? Color.accentColor : .secondary).frame(width: 19)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).font(.callout.weight(selected ? .semibold : .regular)).lineLimit(1)
+                if let subtitle { Text(subtitle).font(.caption2).foregroundStyle(.secondary).lineLimit(1) }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, 7).padding(.horizontal, 6)
+        .background(selected ? Color.accentColor.opacity(0.13) : .clear, in: RoundedRectangle(cornerRadius: 7))
+        .contentShape(Rectangle())
+    }
+
+    private var toolbar: some View {
+        HStack(spacing: 11) {
+            Label("连接诊断", systemImage: "point.3.connected.trianglepath.dotted").font(.headline)
+            Spacer()
+            Button { sheet = .setup } label: { Label("组件状态", systemImage: "shippingbox") }
+            Button { Task { await model.refresh() } } label: { Label("刷新", systemImage: "arrow.clockwise") }
+                .keyboardShortcut("r")
+                .disabled(model.worktree == nil || model.operation != nil)
+        }
+        .padding(.horizontal, 20).padding(.vertical, 12)
+    }
+
+    private var hero: some View {
+        HStack(alignment: .center, spacing: 18) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("连接诊断").font(.system(size: 34, weight: .bold, design: .default))
+                Text(model.worktree?.name ?? "本机工作空间").font(.callout.weight(.medium)).foregroundStyle(Color.white.opacity(0.8))
+                HStack(spacing: 8) {
+                    Button { model.openNewChat() } label: { Label("新建 Codex 对话", systemImage: "plus") }
+                        .disabled(model.worktree == nil)
+                    Button { sheet = .upload } label: { Label("上传已有采集", systemImage: "arrow.up") }
+                        .disabled(model.session == nil || model.operation != nil)
+                }
+                .controlSize(.large)
+            }
+            .layoutPriority(1)
+            Spacer(minLength: 0)
+            HStack(spacing: 6) {
+                ForEach(LinkStage.allCases) { stage in
+                    let status = model.link(stage)
+                    Button { model.stage = stage } label: {
+                        VStack(spacing: 6) {
+                            Image(systemName: stage.symbol).font(.system(size: 16, weight: .semibold))
+                            Text(stage.shortTitle).font(.caption2.weight(.medium)).lineLimit(1)
+                        }
+                        .frame(minWidth: 41, idealWidth: 54, maxWidth: 65, minHeight: 57)
+                        .background(.white.opacity(model.stage == stage ? 0.2 : 0.09), in: RoundedRectangle(cornerRadius: 9))
+                        .foregroundStyle(status.tone == .good ? Color.mint : status.tone == .warning ? Color.yellow : Color.white.opacity(0.8))
+                    }
+                    .buttonStyle(.plain)
+                    .help("\(stage.title) · \(status.label)")
+                }
+            }
+        }
+        .foregroundStyle(.white)
+        .padding(22)
+        .background(LinearGradient(colors: [Color(red: 0.06, green: 0.11, blue: 0.24), Color(red: 0.14, green: 0.25, blue: 0.48)], startPoint: .leading, endPoint: .trailing), in: RoundedRectangle(cornerRadius: 15))
+    }
+
+    private var captureBar: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "waveform.path").font(.headline).foregroundStyle(Color.accentColor).frame(width: 36)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("全局自动采集").font(.headline)
+                Text("统一采集本机 Codex 会话。暂停后，原有活动保留在本机。").font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            if let enabled = model.snapshot?.captureEnabled {
+                Text(enabled ? "已开启" : "已暂停").font(.caption).foregroundStyle(.secondary)
+                Toggle("全局自动采集", isOn: Binding(get: { enabled }, set: { value in Task { await model.setCapture(value) } }))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .disabled(model.operation != nil)
+            } else {
+                Button(model.snapshot == nil ? "待检查" : "设置采集…") { sheet = .setup }
+                    .disabled(model.operation != nil || model.snapshot == nil)
+            }
+        }
+        .padding(14)
+        .connectorCard()
+    }
+
+    private var missingTools: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "shippingbox").foregroundStyle(.orange)
+            Text(model.snapshot?.cliVersion == nil ? "缺少 FormSy CLI" : "当前工作树尚未就绪 · SOP")
+            Spacer()
+            Button("安装到 Codex…") { sheet = .setup }.buttonStyle(.borderedProminent)
+                .disabled(model.operation != nil)
+        }
+        .padding(12)
+        .connectorCard()
+    }
+
+    private var chain: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("连接链路").font(.headline)
+                Spacer()
+                if let chat = model.session {
+                    Button { model.open(chat) } label: { Image(systemName: "arrow.up.right.square") }
+                        .buttonStyle(.borderless).help("在 Codex 打开所选会话")
+                }
+            }
+            .padding(.bottom, 4)
+            ForEach(LinkStage.allCases) { item in
+                let status = model.link(item)
+                Button { model.stage = item } label: {
+                    HStack(spacing: 9) {
+                        Image(systemName: item.symbol).frame(width: 24).foregroundStyle(status.tone.color)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(item.title).font(.callout.weight(.semibold))
+                            Text(status.detail).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                        Spacer(minLength: 3)
+                        LinkBadge(status: status)
+                        Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
+                    }
+                    .padding(7)
+                    .background(model.stage == item ? Color.accentColor.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 7))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(14)
+        .connectorCard()
+    }
+
+    private var detail: some View {
+        let selected = model.stage
+        let data = model.snapshot
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("节点详情").font(.headline)
+                Spacer()
+                LinkBadge(status: model.link(selected))
+            }
+            Divider()
+            Text(selected.title).font(.title3.weight(.semibold))
+            Text(model.link(selected).detail).font(.callout).foregroundStyle(.secondary)
+            if let info = data {
+                switch selected {
+                case .capture:
+                    facts([("CLI", info.cliVersion ?? "未安装"), ("SOP", info.sopVersion ?? "未就绪"), ("监听进程", info.workerState), ("会话活动", info.activities.map { "\($0) 条" } ?? "尚未发现")])
+                    Button("检查安装与采集") { sheet = .setup }
+                case .project:
+                    facts([("工作树", model.worktree?.name ?? "—"), ("Git 仓库", info.repository ?? info.remote ?? "尚未读取"), ("项目", info.projectName ?? info.projectID ?? "未关联"), ("会话绑定", model.session == nil ? "未选择会话" : info.sessionBound ? "已绑定" : "待核验")])
+                    if info.projectID == nil { Button("绑定 FormSy 项目…") { sheet = .project } }
+                    if info.sessionBindingState == "awaiting_binding", let tree = model.worktree, let chat = model.session {
+                        Button("绑定所选会话") {
+                            Task {
+                                await model.perform("正在关联当前会话") {
+                                    try await model.settings.service.bindSession(worktree: tree.url, sessionID: chat.id)
+                                    return "FormSy 已处理所选会话的绑定。"
+                                }
+                            }
+                        }
+                    } else if !info.sessionBound {
+                        Text("发送第一条 Codex 消息后，刷新这里查看采集和绑定结果。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                case .approval:
+                    facts([("FormSy 账号", info.account ?? info.authState), ("上传状态", info.uploadState), ("会话", model.session?.title ?? "未选择")])
+                    Button("选择要上传的活动…") { sheet = .upload }.disabled(model.session == nil)
+                case .git:
+                    facts([("连接", info.connectionID ?? "待配置"), ("Git 提交", info.gitOID ?? "等待回执")])
+                    Button("刷新 Git 状态") { Task { await model.refresh(reloadSessions: false) } }
+                case .server:
+                    facts([("入库", info.serverIngested), ("Git 提交", info.gitOID ?? "等待回执")])
+                    Button("核对 Server 回执") { Task { await model.refresh(reloadSessions: false, checkServer: true) } }
+                case .web:
+                    facts([("Web 会话", info.formsySessionID ?? "等待入库"), ("核验", model.webVerified ? "已核验本次提交" : "尚未核验")])
+                    if let link = model.webSessionURL {
+                        Link("打开 FormSy Web 会话", destination: link)
+                        if !model.webVerified { Button("我已核对本次消息") { model.confirmWeb() }.disabled(info.gitOID == nil) }
+                    }
+                }
+            } else {
+                ProgressView().controlSize(.small)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .disabled(model.operation != nil)
+        .connectorCard()
+    }
+
+    private func facts(_ entries: [(String, String)]) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            ForEach(entries, id: \.0) { label, value in
+                HStack(alignment: .firstTextBaseline, spacing: 7) {
+                    Text(label).foregroundStyle(.secondary)
+                    Spacer(minLength: 4)
+                    Text(value).fontWeight(.medium).multilineTextAlignment(.trailing).textSelection(.enabled)
+                }
+                .font(.caption)
+            }
+        }
+        .padding(9)
+        .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private var statusBar: some View {
+        HStack(spacing: 9) {
+            if let running = model.operation {
+                ProgressView().controlSize(.small)
+                Text(running)
+            } else if let notice = model.notice {
+                Image(systemName: "checkmark.circle").foregroundStyle(.green)
+                Text(notice).lineLimit(1).help(notice)
+            } else if let date = model.lastRead {
+                Text("检查于 \(date.formatted(date: .omitted, time: .standard))")
+            }
+            Spacer(minLength: 4)
+            if let endpoint = model.snapshot?.serverOrigin, !endpoint.isEmpty { Text(endpoint).lineLimit(1) }
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .frame(minHeight: 22)
+        .padding(.horizontal, 20).padding(.vertical, 5)
+    }
+}
+
+extension View {
+    func connectorCard() -> some View {
+        background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.primary.opacity(0.08)))
+    }
+}
