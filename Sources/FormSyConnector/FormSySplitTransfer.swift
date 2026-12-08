@@ -128,7 +128,7 @@ extension FormSyService {
 
         let sourceArgs = ["--state", state, "--source-session", sessionID]
         let readArgs = sourceArgs + ["--capture-repo", worktree.path]
-        let status = try await splitDocument(["upload-status"] + readArgs, cwd: worktree)
+        let status = try await splitLocalDocument(["upload-status"] + readArgs, cwd: worktree)
         guard status["upload_revoked"] as? Bool == false, status["requires_reauthorization"] as? Int == 0 else {
             throw FormSyFailure.message("这条会话的上传授权已撤销或需要重新授权。")
         }
@@ -152,9 +152,12 @@ extension FormSyService {
         }
         if !selection.includesAll { try await checkSplitHistory(ids, worktree: worktree, sessionID: sessionID) }
 
+        let context = try await splitLocalDocument(["context"] + sourceArgs + ["--repo", worktree.path], cwd: worktree)
+        let taskArgs = try Self.uploadTaskArguments(context, source: sessionID, worktree: worktree,
+                                                    repositoryIdentity: target.repositoryIdentity, worktreeID: worktreeID)
         let data = try await Self.splitDataCheckout(target: target, directory: directory, git: git)
         let transport = readArgs + ["--repo", data.path, "--remote", target.remote, "--scope-helper", helper.path]
-            + target.scopeArguments + ["--scope-revision", target.revision, "--allow-upload"]
+            + target.scopeArguments + ["--scope-revision", target.revision, "--allow-upload"] + taskArgs
         let consent: String
         if let previous = existing?["revision"] as? String {
             consent = previous
@@ -228,6 +231,33 @@ extension FormSyService {
         } }
         let transferStatus = historyPending ? "history_pending" : confirmed ? "server_ingested" : "git_confirmed_server_pending"
         return FormSyUploadReceipt(status: transferStatus, gitOID: newest.oid)
+    }
+
+    static func uploadTaskArguments(_ context: JSON, source: String, worktree: URL,
+                                    repositoryIdentity: String, worktreeID: String) throws -> [String] {
+        guard context["source_session_id"] as? String == source,
+              context["repository_identity"] as? String == repositoryIdentity,
+              context["worktree_id"] as? String == worktreeID,
+              let path = context["repository"] as? String, path.hasPrefix("/"),
+              URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path == worktree.path,
+              let scopeRevision = context["scope_context_revision"] as? Int, scopeRevision >= 0 else {
+            throw FormSyFailure.message("任务上下文与当前会话或工作树不匹配。请在 Codex 打开所选工作树后重试。")
+        }
+        if scopeRevision == 0, context["active_task_id"] is NSNull { return [] }
+        let active = context["active_task_id"] is NSNull ? "none" : context["active_task_id"] as? String
+        guard scopeRevision > 0, let revision = context["context_revision"] as? Int, revision >= scopeRevision,
+              let active, active == "none" || UUID(uuidString: active) != nil else {
+            throw FormSyFailure.message("无法核验当前任务上下文。请刷新后重试。")
+        }
+        return ["--expected-context-revision", String(revision), "--expected-task", active]
+    }
+
+    private func splitLocalDocument(_ args: [String], cwd: URL) async throws -> JSON {
+        for _ in 0..<12 {
+            do { return try await splitDocument(args, cwd: cwd) }
+            catch FormSyFailure.message("state_busy_or_missing") { try await Task.sleep(for: .milliseconds(350)) }
+        }
+        return try await splitDocument(args, cwd: cwd)
     }
 
     private func checkSplitHistory(_ ids: [String], worktree: URL, sessionID: String) async throws {

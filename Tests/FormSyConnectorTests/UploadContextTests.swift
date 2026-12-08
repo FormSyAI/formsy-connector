@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import FormSyConnector
 
@@ -77,5 +78,29 @@ struct UploadContextTests {
         let stopped: [String: Any] = ["approved_selection_complete": false, "reading_records_unscanned": 0,
                                      "reading_sealed_through": 900]
         #expect(FormSyService.pendingReadingCursor(stopped, through: 1200) == nil)
+    }
+
+    @Test func uploadUsesTheVerifiedSessionsTaskContext() throws {
+        let worktree = URL(fileURLWithPath: "/tmp/formsy-test-worktree").resolvingSymlinksInPath()
+        let activeTask = "d88e1ae9-c355-4570-a442-cc6c4abe5c7b"
+        var context: [String: Any] = ["repository": worktree.path, "source_session_id": "source-1",
+                                      "repository_identity": "git:repo-1", "worktree_id": "tree-1",
+                                      "active_task_id": activeTask, "context_revision": 4, "scope_context_revision": 2]
+        func arguments(_ context: [String: Any]) throws -> [String] {
+            try FormSyService.uploadTaskArguments(context, source: "source-1", worktree: worktree,
+                                                    repositoryIdentity: "git:repo-1", worktreeID: "tree-1")
+        }
+        #expect(try arguments(context) == ["--expected-context-revision", "4", "--expected-task", activeTask])
+
+        for key in ["source_session_id", "repository_identity", "worktree_id", "repository", "active_task_id"] {
+            var invalid = context
+            invalid[key] = "different"
+            #expect(throws: FormSyFailure.self) { try arguments(invalid) }
+        }
+
+        context["active_task_id"] = NSNull()
+        #expect(try arguments(context) == ["--expected-context-revision", "4", "--expected-task", "none"])
+        context["scope_context_revision"] = 0
+        #expect(try arguments(context).isEmpty)
     }
 }
