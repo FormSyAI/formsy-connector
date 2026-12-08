@@ -86,15 +86,20 @@ enum CommandRunner {
         commandEnvironment.merge(environment) { _, value in value }
         process.environment = commandEnvironment
         try process.run()
+        let pid = process.processIdentifier
+        let group = getpgid(pid) == pid ? pid : nil
+        func isRunning() -> Bool {
+            process.isRunning || group.map { kill(-$0, 0) == 0 } == true
+        }
         let deadline = ProcessInfo.processInfo.systemUptime + timeout
         while process.isRunning {
             if Task.isCancelled || ProcessInfo.processInfo.systemUptime >= deadline {
                 process.terminate()
                 let grace = ProcessInfo.processInfo.systemUptime + 1
-                while process.isRunning && ProcessInfo.processInfo.systemUptime < grace {
+                while isRunning() && ProcessInfo.processInfo.systemUptime < grace {
                     Thread.sleep(forTimeInterval: 0.04)
                 }
-                if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+                if isRunning() { kill(group.map { -$0 } ?? pid, SIGKILL) }
                 process.waitUntilExit()
                 try Task.checkCancellation()
                 throw ConnectorError.message("\(executable.lastPathComponent) 执行超时，请稍后重试。")

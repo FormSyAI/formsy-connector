@@ -2,8 +2,13 @@ import Darwin
 import Foundation
 import SwiftUI
 
+struct WorktreeCreationResult: Sendable {
+    let worktree: CodexWorktree
+    let warning: String?
+}
+
 extension CodexService {
-    func createWorktree(from source: CodexWorktree, branch name: String) async throws -> CodexWorktree {
+    func createWorktree(from source: CodexWorktree, branch name: String) async throws -> WorktreeCreationResult {
         let branch = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let git = URL(fileURLWithPath: "/usr/bin/git")
         let validation = try await CommandRunner.run(git, ["check-ref-format", "--branch", branch], cwd: source.url)
@@ -15,24 +20,24 @@ extension CodexService {
         if existing.status == 0 { throw ConnectorError.message("分支 \(branch) 已存在，请换一个名称。") }
 
         let manager = FileManager.default
-        let root = FormSyService.codexHome.appendingPathComponent("worktrees", isDirectory: true)
-        try manager.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        let parent = root.appendingPathComponent(UUID().uuidString.lowercased(), isDirectory: true)
+        try manager.createDirectory(at: managedWorktreeDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let parent = managedWorktreeDirectory.appendingPathComponent(UUID().uuidString.lowercased(), isDirectory: true)
         try manager.createDirectory(at: parent, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { _ = rmdir(parent.path) }
 
         let destination = parent.appendingPathComponent(source.url.lastPathComponent, isDirectory: true)
         let result = try await CommandRunner.run(git, ["worktree", "add", "-b", branch, "--", destination.path, "HEAD"],
                                                  cwd: source.url, timeout: 120)
+        let detail = String(decoding: result.stderr, as: UTF8.self).split(whereSeparator: \.isNewline).last.map(String.init)
         let canonicalPath = destination.resolvingSymlinksInPath().standardizedFileURL.path
         if let created = try? await worktrees(in: source.url).first(where: { $0.id == canonicalPath && $0.branch == branch }) {
-            return created
+            let warning = result.status == 0 ? nil : (detail ?? "Git 返回退出码 \(result.status)。")
+            return WorktreeCreationResult(worktree: created, warning: warning)
         }
         if result.status == 0 {
             throw ConnectorError.message("Git 已创建工作树，请刷新工作树列表确认。")
         }
-        let detail = String(decoding: result.stderr, as: UTF8.self).split(whereSeparator: \.isNewline).last
-        throw ConnectorError.message(detail.map(String.init) ?? "Git 无法创建工作树。")
+        throw ConnectorError.message(detail ?? "Git 无法创建工作树。")
     }
 }
 

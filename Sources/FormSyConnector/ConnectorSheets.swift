@@ -64,6 +64,8 @@ struct SettingsSheet: View {
     @ConnectorState private var web = ""
     @ConnectorState private var updateStatus = DailyUpdates.status
     @ConnectorState private var error: String?
+    @ConnectorState private var captureServer: String?
+    @ConnectorState private var settingCaptureServer = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 15) {
@@ -71,6 +73,12 @@ struct SettingsSheet: View {
             Form {
                 TextField("FormSy Server", text: $server, prompt: Text("沿用 CLI 默认 Server"))
                 TextField("FormSy Web", text: $web, prompt: Text("与 Server 同域"))
+                if let captureServer { LabeledContent("本机新会话采集 Server", value: captureServer) }
+                if let account = model.account, captureServer != account.serverOrigin,
+                   ConnectorSettings.origin(server)?.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")) == account.serverOrigin {
+                    Button("用当前登录 Server 采集新会话") { Task { await setCaptureServer(account) } }
+                        .disabled(settingCaptureServer)
+                }
                 LabeledContent("每日自动更新", value: updateStatus)
                 if let previous = ConnectorSettings.defaults.object(forKey: "lastDailyUpdate") as? Date {
                     LabeledContent("上次自动检查", value: previous.formatted(date: .abbreviated, time: .shortened))
@@ -105,6 +113,17 @@ struct SettingsSheet: View {
             web = model.settings.web
             updateStatus = DailyUpdates.status
         }
+        .task { captureServer = await model.settings.service.defaultCaptureServer() }
+    }
+
+    private func setCaptureServer(_ account: FormSyAccount) async {
+        settingCaptureServer = true
+        defer { settingCaptureServer = false }
+        do {
+            try await model.settings.service.setDefaultCaptureServer(to: account)
+            captureServer = await model.settings.service.defaultCaptureServer()
+            error = nil
+        } catch { self.error = error.localizedDescription }
     }
 
     private func saveOrigins() -> Bool {

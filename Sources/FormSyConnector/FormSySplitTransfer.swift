@@ -155,7 +155,13 @@ extension FormSyService {
         let context = try await splitLocalDocument(["context"] + sourceArgs + ["--repo", worktree.path], cwd: worktree)
         let taskArgs = try Self.uploadTaskArguments(context, source: sessionID, worktree: worktree,
                                                     repositoryIdentity: target.repositoryIdentity, worktreeID: worktreeID)
-        let data = try await Self.splitDataCheckout(target: target, directory: directory, git: git)
+        if let captured = context["actor"] as? JSON,
+           let identity = try? await splitDocument(["native", "collector-identity", "--server", target.origin,
+                "--expected-server-id", target.instance] + (target.loopback ? ["--allow-loopback-http"] : []), cwd: worktree),
+           let current = identity["actor"] as? JSON, Self.collectorsDiffer(captured, current) {
+            throw FormSyFailure.message(Self.captureIdentityMismatch)
+        }
+        let data = try await Self.splitDataCheckout(remote: target.remote, directory: directory, git: git)
         let transport = readArgs + ["--repo", data.path, "--remote", target.remote, "--scope-helper", helper.path]
             + target.scopeArguments + ["--scope-revision", target.revision, "--allow-upload"] + taskArgs
         let consent: String
@@ -199,6 +205,8 @@ extension FormSyService {
             receipt = try await syncSession(syncArgs, worktree: worktree, followReading: selection.includesAll)
         } catch is CancellationError {
             throw CancellationError()
+        } catch FormSyFailure.message("native_publication_actor_changed") {
+            throw FormSyFailure.message(Self.captureIdentityMismatch)
         } catch {
             throw FormSyFailure.message("Git 发布结果待核验。请先刷新回执，再处理本次上传。")
         }
@@ -231,6 +239,15 @@ extension FormSyService {
         } }
         let transferStatus = historyPending ? "history_pending" : confirmed ? "server_ingested" : "git_confirmed_server_pending"
         return FormSyUploadReceipt(status: transferStatus, gitOID: newest.oid)
+    }
+
+    private static let captureIdentityMismatch = "这条会话的采集账号与所选 Server 的 FormSy 登录不一致。记录仍保存在本机。可在设置中核对本机采集 Server，再用正确账号新建对话。"
+
+    static func collectorsDiffer(_ captured: JSON, _ current: JSON) -> Bool {
+        let keys = ["provider", "provider_instance", "id"]
+        let previous = keys.compactMap { captured[$0] as? String }
+        let verified = keys.compactMap { current[$0] as? String }
+        return previous.count == keys.count && verified.count == keys.count && previous != verified
     }
 
     static func uploadTaskArguments(_ context: JSON, source: String, worktree: URL,
@@ -363,23 +380,34 @@ extension FormSyService {
         return ([main].compactMap { $0 } + others).filter { seen.insert($0).inserted }
     }
 
-    private static func splitDataCheckout(target: FormSySplitTarget, directory: URL, git: URL) async throws -> URL {
-        guard let repository = gitHubRepository(target.remote), let name = repository.split(separator: "/").last,
+    static func splitDataCheckout(remote: String, directory: URL, git: URL) async throws -> URL {
+        guard let repository = gitHubRepository(remote), let name = repository.split(separator: "/").last,
               name != ".", name != ".." else { throw FormSyFailure.message("Trace 仓库路径无效。") }
-        let checkout = directory.appendingPathComponent(String(name), isDirectory: true)
-        if !FileManager.default.fileExists(atPath: checkout.path) {
+        let key = splitSHA(repository.lowercased())
+        let checkout = directory.appendingPathComponent("\(name.lowercased())-\(key)", isDirectory: true)
+        let legacy = directory.appendingPathComponent(String(name), isDirectory: true)
+        let files = FileManager.default
+        if !files.fileExists(atPath: checkout.path) {
+            // Older builds may have frozen, unpushed Git objects in the original checkout.
+            if files.fileExists(atPath: legacy.path), let existing = try? await verifiedCheckout(legacy, remote: remote, git: git) {
+                return existing
+            }
             _ = try await runChecked(git, ["-c", "core.hooksPath=/dev/null", "clone", "--no-checkout", "--origin", "origin",
-                                            "--", target.remote, checkout.path], timeout: 70)
+                                            "--", remote, checkout.path], timeout: 70)
         }
+        return try await verifiedCheckout(checkout, remote: remote, git: git)
+    }
+
+    private static func verifiedCheckout(_ checkout: URL, remote: String, git: URL) async throws -> URL {
         let info = try checkout.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
         guard info.isDirectory == true, info.isSymbolicLink == false else {
             throw FormSyFailure.message("Trace 本地 checkout 已改变。")
         }
-        let root = try await runChecked(git, ["rev-parse", "--show-toplevel"], cwd: checkout)
-        let remote = try await runChecked(git, ["remote", "get-url", "--push", "--all", "origin"], cwd: checkout)
+        let root = try await runChecked(git, ["rev-parse", "--show-toplevel"], cwd: checkout).text.trimmingCharacters(in: .newlines)
+        let destinations = try await runChecked(git, ["remote", "get-url", "--push", "--all", "origin"], cwd: checkout)
         let canonical = checkout.resolvingSymlinksInPath().standardizedFileURL
-        guard root.text.trimmingCharacters(in: .whitespacesAndNewlines) == canonical.path,
-              remote.text.split(whereSeparator: \.isNewline).map(String.init) == [target.remote] else {
+        guard root.hasPrefix("/"), URL(fileURLWithPath: root).resolvingSymlinksInPath().standardizedFileURL.path == canonical.path,
+              destinations.text.split(whereSeparator: \.isNewline).map(String.init) == [remote] else {
             throw FormSyFailure.message("Trace checkout 的 Git 根或推送地址与已确认目标不一致。")
         }
         return canonical

@@ -162,8 +162,9 @@ struct ConnectorView: View {
             case .newWorktree(let tree):
                 NewWorktreeSheet(worktree: tree) { branch in
                     let created = try await model.codex.createWorktree(from: tree, branch: branch)
-                    try await model.openRepository(at: created.url, rememberAccess: false)
+                    try await model.openRepository(at: created.worktree.url, rememberAccess: false)
                     model.notice = "已创建并打开工作树「\(branch)」。"
+                    if let warning = created.warning { model.problem = "工作树已创建，Git 检出报告异常。\(warning)" }
                 }
             }
         }
@@ -522,7 +523,7 @@ struct ConnectorView: View {
                         Button("绑定所选会话") {
                             Task {
                                 await model.perform("正在关联当前会话") {
-                                    try await model.settings.service.bindSession(worktree: tree.url, sessionID: chat.id)
+                                    try await model.settings.service.bindSession(worktree: tree.url, sessionID: chat.id, observedCWD: chat.cwd)
                                     return "FormSy 已处理所选会话的绑定。"
                                 }
                             }

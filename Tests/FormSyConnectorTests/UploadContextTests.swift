@@ -3,6 +3,18 @@ import Testing
 @testable import FormSyConnector
 
 struct UploadContextTests {
+    @Test func distinguishesCollectorsByStableProviderIdentity() {
+        let actor: FormSyService.JSON = ["provider": "github", "provider_instance": "https://github.com",
+                                         "id": "11", "login": "original"]
+        let renamed = actor.merging(["login": "renamed"]) { _, current in current }
+        let anotherAccount = actor.merging(["id": "22"]) { _, current in current }
+        let anotherInstance = actor.merging(["provider_instance": "https://another.example"]) { _, current in current }
+        #expect(!FormSyService.collectorsDiffer(actor, renamed))
+        #expect(FormSyService.collectorsDiffer(actor, anotherAccount))
+        #expect(FormSyService.collectorsDiffer(actor, anotherInstance))
+        #expect(!FormSyService.collectorsDiffer(actor, ["login": "incomplete"]))
+    }
+
     private let origin = "https://formsy.example"
     private let server = "server-1"
     private let project = "project-1"
@@ -78,6 +90,30 @@ struct UploadContextTests {
         let stopped: [String: Any] = ["approved_selection_complete": false, "reading_records_unscanned": 0,
                                      "reading_sealed_through": 900]
         #expect(FormSyService.pendingReadingCursor(stopped, through: 1200) == nil)
+    }
+
+    @Test func fullHistoryContinuesWhileTheOriginalSnapshotAdvances() async throws {
+        let deadline = ProcessInfo.processInfo.systemUptime + 10
+        func batch(_ cursor: Int) -> FormSyService.JSON {
+            ["reading_records_snapshot": 500, "reading_records_unscanned": 500 - cursor,
+             "reading_sealed_through": cursor, "approved_selection_complete": cursor == 500,
+             "scope_revision": "same-scope", "consent_revision": "same-consent"]
+        }
+        var cursor = 100
+        let complete = try await FormSyService.finishReading(from: batch(cursor), until: deadline) { _ in
+            cursor += 100
+            return batch(cursor)
+        }
+        #expect(complete["approved_selection_complete"] as? Bool == true)
+        #expect(cursor == 500)
+
+        var calls = 0
+        let stalled = try await FormSyService.finishReading(from: batch(100), until: deadline) { _ in
+            calls += 1
+            return batch(calls == 1 ? 100 : 500)
+        }
+        #expect(stalled["reading_sealed_through"] as? Int == 100)
+        #expect(calls == 1)
     }
 
     @Test func uploadUsesTheVerifiedSessionsTaskContext() throws {

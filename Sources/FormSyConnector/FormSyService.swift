@@ -134,7 +134,7 @@ struct FormSyService {
     var server = ""
     var allowLoopbackHTTP = false
 
-    private static var isolatedHome: URL? {
+    static var isolatedHome: URL? {
         guard let value = ProcessInfo.processInfo.environment["FORMSY_CONNECTOR_HOME"], value.hasPrefix("/") else { return nil }
         return URL(fileURLWithPath: value, isDirectory: true).resolvingSymlinksInPath()
     }
@@ -231,7 +231,7 @@ struct FormSyService {
            UUID(uuidString: instance) != nil {
             result.serverInstanceID = instance
         }
-        if authInfo.status == "verified" { result.matchingProjects = try? await projects(worktree: worktree) }
+        async let discovery = authInfo.status == "verified" ? try? await projects(worktree: worktree) : nil
         if let projectID = result.projectID {
             let bound = await observation(cli, ["project", "show", "--json"], cwd: worktree)
             let receipt = bound["binding"] as? JSON ?? bound
@@ -241,15 +241,14 @@ struct FormSyService {
                 if let actualOrigin, let expectedOrigin, actualOrigin != expectedOrigin {
                     result.projectID = nil
                     result.notes.append("现有 Git 绑定属于另一台 FormSy Server。")
-                } else if let match = result.matchingProjects?.first(where: { $0.id == projectID }) {
-                    result.projectName = match.name
-                    if let instance = result.serverInstanceID,
-                       actualOrigin != nil, actualOrigin == expectedOrigin, receipt["server_id"] as? String == instance {
-                        result.projectScope = FormSyProjectScope(serverID: instance, projectID: projectID)
-                    }
+                } else if let instance = result.serverInstanceID, let actualOrigin, actualOrigin == expectedOrigin,
+                          receipt["server_id"] as? String == instance {
+                    result.projectScope = FormSyProjectScope(serverID: instance, projectID: projectID)
                 }
             }
         }
+        result.matchingProjects = await discovery
+        result.projectName = result.matchingProjects?.first { $0.id == result.projectID }?.name
         if let binding = projectInfo["binding"] as? JSON, let reason = binding["reason"] as? String,
            binding["status"] as? String != "ready" {
             result.notes.append(reason)
@@ -440,6 +439,24 @@ struct FormSyService {
         _ = try await call(["login", "--json"] + targetFlags, timeout: 650)
     }
 
+    func defaultCaptureServer() async -> String? {
+        guard let cli = Self.cli else { return nil }
+        let result = await observation(cli, ["config", "show"])
+        return (result["config"] as? JSON)?["server"] as? String
+    }
+
+    func setDefaultCaptureServer(to account: FormSyAccount) async throws {
+        guard let cli = Self.cli else { throw FormSyFailure.message("请先安装 FormSy CLI。") }
+        let auth = await probeAuth(cli)
+        guard auth.status == "verified", auth.document["origin"] as? String == account.serverOrigin,
+              auth.document["login"] as? String == account.login,
+              let instance = auth.document["server_id"] as? String, UUID(uuidString: instance) != nil else {
+            throw FormSyFailure.message("无法核验本次 FormSy 登录，请重新登录后再试。")
+        }
+        _ = try await call(["config", "set-server", account.serverOrigin, "--expected-server-id", instance]
+                           + (account.isLoopback ? ["--allow-loopback-http"] : []))
+    }
+
     func setup(worktree: URL? = nil, upgrade: Bool = false) async throws {
         let status = try await Self.python()
         try FileManager.default.createDirectory(at: Self.codexHome, withIntermediateDirectories: true)
@@ -486,17 +503,40 @@ struct FormSyService {
         _ = try await call(["capture", "install", "--codex-home", Self.codexHome.path], cwd: worktree, timeout: 90)
     }
 
-    func bindSession(worktree: URL, sessionID: String) async throws {
+    func bindSession(worktree: URL, sessionID: String, observedCWD: URL? = nil) async throws {
         guard Self.identifier(sessionID) else { throw FormSyFailure.message("Codex 会话 ID 无效。") }
         let canonical = worktree.resolvingSymlinksInPath().standardizedFileURL.path
         let status = try Self.document((try await call(["capture", "status"], cwd: worktree)).stdout)
-        if let row = (status["session_diagnostics"] as? [String: JSON])?[sessionID],
+        let row = (status["session_diagnostics"] as? [String: JSON])?[sessionID]
+        if let row,
            row["source_session_id"] as? String == sessionID, row["binding_status"] as? String == "bound",
            row["repository"] as? String == canonical { return }
-        guard status["enabled"] as? Bool == true,
-              Self.pendingRegistration(in: status, source: sessionID, worktree: worktree) != nil else {
-            throw FormSyFailure.message("这条会话尚无可绑定的本地采集登记。请先从选定工作树启动或继续对话并刷新。")
+        guard status["enabled"] as? Bool == true else { throw FormSyFailure.message("请先开启全局采集。") }
+        if Self.pendingRegistration(in: status, source: sessionID, worktree: worktree) == nil {
+            let discovered = row?["source_session_id"] as? String == sessionID &&
+                row?["binding_status"] as? String == "not_collected" && row?["source_cwd"] as? String == canonical
+            guard row == nil || discovered, observedCWD?.resolvingSymlinksInPath().standardizedFileURL.path == canonical,
+                  let cli = Self.cli else {
+                throw FormSyFailure.message("这条会话尚无可绑定的本地采集登记。请先从选定工作树启动或继续对话并刷新。")
+            }
+            // A worktree-scoped status excludes unbound registrations. Resolve just the selected source.
+            var environment = Self.environment
+            environment["CODEX_THREAD_ID"] = sessionID
+            let output = try await Self.runChecked(cli, ["capture", "context", "--repo", canonical],
+                                                   cwd: worktree, environment: environment, timeout: 15)
+            let context = try Self.document(output.stdout)
+            guard context["source_session_id"] as? String == sessionID, context["repository"] as? String == canonical,
+                  let worktreeID = context["worktree_id"] as? String, Self.worktreeIdentity(worktreeID) else {
+                throw FormSyFailure.message("会话登记与选定的工作树不匹配。")
+            }
+            if context["status"] as? String == "bound" { return }
+            guard context["status"] as? String == "awaiting_binding",
+                  (context["registration"] as? JSON)?["revision"] as? Int == 0,
+                  let count = context["pending_activities"] as? Int, count > 0 else {
+                throw FormSyFailure.message("这条会话还没有可绑定的本地活动。")
+            }
         }
+        guard !Task.isCancelled else { throw CancellationError() }
         // The documented revision for an observed unbound registration is zero.
         _ = try await call(["capture", "bind", "--repo", canonical, "--source-session", sessionID,
                             "--expected-registration-revision", "0", "--event-id", "connector-bind-\(UUID().uuidString)"], cwd: worktree)
@@ -643,18 +683,27 @@ struct FormSyService {
 
     func syncSession(_ args: [String], worktree: URL, followReading: Bool) async throws -> JSON {
         let deadline = ProcessInfo.processInfo.systemUptime + 900
-        var receipt = try Self.document((try await call(args, cwd: worktree, timeout: 540)).stdout)
-        guard followReading, let snapshot = receipt["reading_records_snapshot"] as? Int,
+        let receipt = try Self.document((try await call(args, cwd: worktree, timeout: 540)).stdout)
+        guard followReading else { return receipt }
+        return try await Self.finishReading(from: receipt, until: deadline) { timeout in
+            try Self.document((try await call(args, cwd: worktree, timeout: timeout)).stdout)
+        }
+    }
+
+    static func finishReading(from initial: JSON, until deadline: TimeInterval,
+                              sync: (TimeInterval) async throws -> JSON) async throws -> JSON {
+        var receipt = initial
+        guard let snapshot = receipt["reading_records_snapshot"] as? Int,
               let scope = receipt["scope_revision"] as? String, let consent = receipt["consent_revision"] as? String else {
             return receipt
         }
         // A live session can keep growing. Stop at this operation's first observed snapshot.
-        for _ in 0..<2 {
+        while let previous = pendingReadingCursor(receipt, through: snapshot) {
             let budget = deadline - ProcessInfo.processInfo.systemUptime
-            guard budget > 0, let previous = Self.pendingReadingCursor(receipt, through: snapshot) else { break }
+            guard budget > 0 else { break }
             let next: JSON
             do {
-                next = try Self.document((try await call(args, cwd: worktree, timeout: min(budget, 540))).stdout)
+                next = try await sync(min(budget, 540))
             } catch is CancellationError {
                 throw CancellationError()
             } catch {

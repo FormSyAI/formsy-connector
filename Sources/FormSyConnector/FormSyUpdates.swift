@@ -35,7 +35,7 @@ extension FormSyService {
             return FormSyUpdateResult(summary: "已对齐上游 · \(revisions)", cliCommit: cliCommit, sopCommit: sopCommit, changed: false)
         }
         guard apply else {
-            let available = differs && installedVersion != nil
+            let available = differs && !needsSetup && installedVersion != nil
             return FormSyUpdateResult(summary: "\(available ? "有可用更新" : "需要安装组件") · \(revisions)",
                                       cliCommit: cliCommit, sopCommit: sopCommit, changed: true, updateAvailable: available)
         }
@@ -57,7 +57,7 @@ extension FormSyService {
             return FormSyUpdateResult(summary: "已装配到 Codex · \(revisions)", cliCommit: cliCommit, sopCommit: sopCommit, changed: true)
         }
 
-        let stage = support.appendingPathComponent("stage-\(UUID().uuidString)").resolvingSymlinksInPath()
+        let stage = try Self.canonicalUpdateDirectory(support).appendingPathComponent("stage-\(UUID().uuidString)")
         try files.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? files.removeItem(at: stage) }
         let cliSource = stage.appendingPathComponent("cli")
@@ -135,6 +135,15 @@ extension FormSyService {
             }
             throw FormSyFailure.message("无法检查 \(upstream.rawValue)：\(message)")
         }
+    }
+
+    static func canonicalUpdateDirectory(_ directory: URL) throws -> URL {
+        // The upstream importer rejects symlink parents, including macOS /tmp and /var aliases.
+        guard let path = realpath(directory.path, nil) else {
+            throw FormSyFailure.message("无法解析本机更新目录。")
+        }
+        defer { free(path) }
+        return URL(fileURLWithPath: String(cString: path), isDirectory: true)
     }
 
     private static func checkout(_ upstream: FormSyUpstream, git: URL, commit: String, at path: URL) async throws {

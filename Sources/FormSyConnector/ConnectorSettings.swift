@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import ServiceManagement
 
@@ -9,7 +10,15 @@ struct FormSyProjectScope: Equatable {
 }
 
 struct ConnectorSettings: Equatable {
-    static let defaults = UserDefaults(suiteName: "com.formsy.connector") ?? .standard
+    static let defaults = UserDefaults(suiteName: preferencesDomain(isolatedHome: FormSyService.isolatedHome)) ?? .standard
+
+    static func preferencesDomain(isolatedHome: URL?) -> String {
+        let bundleDomain = "com.formsy.connector"
+        guard let isolatedHome else { return bundleDomain }
+        let path = isolatedHome.resolvingSymlinksInPath().standardizedFileURL.path
+        let digest = SHA256.hash(data: Data(path.utf8)).map { String(format: "%02x", $0) }.joined()
+        return "\(bundleDomain).isolated.\(digest)"
+    }
 
     var repositoryPath = ""
     var worktreePath = ""

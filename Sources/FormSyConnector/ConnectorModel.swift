@@ -483,15 +483,16 @@ final class ConnectorModel {
             guard selectionRevision == revision, settings == currentSettings, !Task.isCancelled else { return }
             legacyTraceScope = nil
         }
-        if let sessionID, diagnostics.projectVerified, diagnostics.captureEnabled == true,
-           diagnostics.sessionBindingState == "awaiting_binding" {
+        if let chat = session, chat.id == sessionID, diagnostics.projectVerified, diagnostics.captureEnabled == true,
+           diagnostics.sessionBindingState == "awaiting_binding" ||
+            (diagnostics.sessionBindingState == "not_collected" && chat.cwd == worktree.url) {
             if let previous = snapshot, previous.sessionBindingState == "awaiting_binding", !reloadSessions,
                let problem = previous.sessionBindingProblem {
                 diagnostics.sessionBindingProblem = problem
             } else {
                 do {
-                    try await service.bindSession(worktree: worktree.url, sessionID: sessionID)
-                    if let rebound = await service.refreshLocalDiagnostics(worktree: worktree.url, sessionID: sessionID,
+                    try await service.bindSession(worktree: worktree.url, sessionID: chat.id, observedCWD: chat.cwd)
+                    if let rebound = await service.refreshLocalDiagnostics(worktree: worktree.url, sessionID: chat.id,
                             traceConnections: currentSettings.traceConnections, using: diagnostics) { diagnostics = rebound }
                 } catch {
                     diagnostics.sessionBindingProblem = error.localizedDescription

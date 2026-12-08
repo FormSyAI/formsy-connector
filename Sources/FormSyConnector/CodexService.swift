@@ -24,9 +24,12 @@ struct CodexSession: Identifiable, Hashable, Sendable {
 
 struct CodexService {
     private let executable: URL?
+    let managedWorktreeDirectory: URL
 
-    init(executable: URL? = nil) {
+    init(executable: URL? = nil,
+         managedWorktreeDirectory: URL = FormSyService.codexHome.appendingPathComponent("worktrees", isDirectory: true)) {
         self.executable = executable ?? Self.findExecutable()
+        self.managedWorktreeDirectory = managedWorktreeDirectory
     }
 
     var isInstalled: Bool { executable != nil }
@@ -48,7 +51,7 @@ struct CodexService {
     }
 
     func codexWorktreeProjects() async throws -> [CodexWorktreeProject] {
-        let candidates = try Self.managedWorktrees(in: FormSyService.codexHome.appendingPathComponent("worktrees", isDirectory: true))
+        let candidates = try Self.managedWorktrees(in: managedWorktreeDirectory)
         guard !candidates.isEmpty else { return [] }
         return try await withServer(experimental: true) { server in
             let projects = try server.pages("project/list", params: ["sortKey": "position", "limit": 100])
@@ -60,11 +63,9 @@ struct CodexService {
                     }
                     return (id, name, Set(roots))
                 }
-            var owners: [String: [String]] = [:]
+            var owners: [String: Set<String>] = [:]
             for tree in candidates {
-                owners[tree.id] = try server.pages("thread/attachmentOwner/list", params: [
-                    "attachmentType": "worktree", "identityKey": tree.id, "archived": false, "limit": 100,
-                ]).compactMap { $0["threadId"] as? String }
+                owners[tree.id] = try Self.worktreeOwners(in: Self.appServerPaths(for: tree.url), using: server)
             }
             let threadIDs = Set(owners.values.flatMap { $0 }).sorted()
             var membership: [String: String] = [:]
@@ -150,9 +151,8 @@ struct CodexService {
     }
 
     func sessions(in worktree: URL) async throws -> [CodexSession] {
-        let originalPath = worktree.standardizedFileURL.path
-        let canonicalPath = Self.directory(originalPath).path
-        let paths = canonicalPath == originalPath ? [canonicalPath] : [canonicalPath, originalPath]
+        let canonicalPath = Self.directory(worktree.path).path
+        let paths = Self.appServerPaths(for: worktree)
 
         return try await withServer { server in
             let filters: [String: Any] = [
@@ -166,15 +166,12 @@ struct CodexService {
             pathFilters["cwd"] = paths
             let directRows = try server.pages("thread/list", params: pathFilters)
             var attachedIds = Set<String>()
+            var attachmentLookupAvailable = true
             do {
-                for path in paths {
-                    let rows = try server.pages("thread/attachmentOwner/list", params: [
-                        "attachmentType": "worktree", "identityKey": path, "archived": false, "limit": 100,
-                    ])
-                    attachedIds.formUnion(rows.compactMap { $0["threadId"] as? String })
-                }
+                attachedIds = try Self.worktreeOwners(in: paths, using: server)
             } catch CodexServiceError.rpc(_, -32601) {
                 // Earlier app-server builds support listing by cwd before attachments.
+                attachmentLookupAvailable = false
             }
 
             var rows = directRows
@@ -188,8 +185,21 @@ struct CodexService {
 
             var matches: [String: CodexSession] = [:]
             for row in rows {
-                guard let session = Self.session(from: row),
-                      session.cwd.path == canonicalPath || attachedIds.contains(session.id) else { continue }
+                guard let session = Self.session(from: row) else { continue }
+                if !attachedIds.contains(session.id) {
+                    guard session.cwd.path == canonicalPath else { continue }
+                    if attachmentLookupAvailable {
+                        do {
+                            let attachments = try server.pages("thread/attachment/list", params: ["threadId": session.id, "limit": 100])
+                            let worktrees = attachments.compactMap { row in
+                                row["attachmentType"] as? String == "worktree" ? row["identityKey"] as? String : nil
+                            }
+                            if !worktrees.isEmpty, !worktrees.contains(where: paths.contains) { continue }
+                        } catch CodexServiceError.rpc(_, -32601) {
+                            attachmentLookupAvailable = false
+                        }
+                    }
+                }
                 matches[session.id] = session
             }
             return matches.values.sorted {
@@ -198,6 +208,30 @@ struct CodexService {
                 return left == right ? $0.id < $1.id : left > right
             }
         }
+    }
+
+    private static func appServerPaths(for worktree: URL) -> [String] {
+        let canonical = directory(worktree.path).path
+        var paths = [canonical]
+        if worktree.path != canonical { paths.append(worktree.path) }
+        // Foundation omits macOS's /private prefix while Codex attachment keys can retain it.
+        if let resolved = realpath(canonical, nil) {
+            defer { free(resolved) }
+            let physical = String(cString: resolved)
+            if !paths.contains(physical) { paths.append(physical) }
+        }
+        return paths
+    }
+
+    private static func worktreeOwners(in paths: [String], using server: CodexRPC) throws -> Set<String> {
+        var owners = Set<String>()
+        for path in paths {
+            let rows = try server.pages("thread/attachmentOwner/list", params: [
+                "attachmentType": "worktree", "identityKey": path, "archived": false, "limit": 100,
+            ])
+            owners.formUnion(rows.compactMap { $0["threadId"] as? String })
+        }
+        return owners
     }
 
     func rename(_ session: CodexSession, to title: String) async throws {
