@@ -64,6 +64,7 @@ final class ConnectorModel {
     var problem: String?
     var sessionsProblem: String?
     var lastRead: Date?
+    var checkingLinks = false
     var updateStatus = DailyUpdates.status
     var updateResult = ConnectorSettings.defaults.string(forKey: "lastDailyResult")
     var componentUpdateAvailable = false
@@ -128,12 +129,18 @@ final class ConnectorModel {
         await refresh(reloadSessions: false)
     }
 
-    func refresh(reloadSessions: Bool = true, checkServer: Bool = false) async {
+    func refresh(reloadSessions: Bool = true) async {
         updateStatus = DailyUpdates.status
         updateResult = ConnectorSettings.defaults.string(forKey: "lastDailyResult") ?? updateResult
         guard let worktree else { return }
         let revision = UUID()
         selectionRevision = revision
+        checkingLinks = true
+        defer {
+            if selectionRevision == revision { checkingLinks = false }
+        }
+        let currentSettings = settings
+        let initial = snapshot == nil
         if reloadSessions {
             do {
                 let available = try await codex.sessions(in: worktree.url)
@@ -141,25 +148,72 @@ final class ConnectorModel {
                 let existingID = session?.id
                 sessions = available
                 session = available.first { $0.id == existingID } ?? available.first
+                if session?.id != existingID { snapshot = nil }
                 sessionsProblem = nil
             } catch {
                 guard selectionRevision == revision else { return }
                 sessionsProblem = error.localizedDescription
             }
         }
-        var diagnostics = await settings.service.diagnose(worktree: worktree.url, sessionID: session?.id, checkServer: checkServer)
-        guard selectionRevision == revision else { return }
-        if !checkServer, let previous = snapshot, previous.serverIngested == "ingested",
-           let publishedAt = previous.gitConfirmedAt, publishedAt == diagnostics.gitConfirmedAt,
-           let source = previous.formsySessionID, source == diagnostics.formsySessionID,
-           previous.projectID == diagnostics.projectID, previous.serverOrigin == diagnostics.serverOrigin,
-           diagnostics.connectionID == nil || diagnostics.connectionID == previous.connectionID {
-            diagnostics.serverIngested = previous.serverIngested
-            diagnostics.connectionID = previous.connectionID
-            diagnostics.gitOID = previous.gitOID
+        let service = currentSettings.service
+        let sessionID = session?.id
+        let connectionID = currentSettings.traceConnectionID.isEmpty ? nil : currentSettings.traceConnectionID
+        var diagnostics = await service.diagnose(worktree: worktree.url, sessionID: sessionID, connectionID: connectionID)
+        guard selectionRevision == revision, settings == currentSettings, !Task.isCancelled else { return }
+        if let sessionID, diagnostics.projectVerified, diagnostics.captureEnabled == true,
+           diagnostics.sessionBindingState == "awaiting_binding" {
+            if let previous = snapshot, previous.sessionBindingState == "awaiting_binding", !reloadSessions,
+               let problem = previous.sessionBindingProblem {
+                diagnostics.sessionBindingProblem = problem
+            } else {
+                do {
+                    try await service.bindSession(worktree: worktree.url, sessionID: sessionID)
+                    diagnostics = await service.diagnose(worktree: worktree.url, sessionID: sessionID, connectionID: connectionID)
+                } catch {
+                    diagnostics.sessionBindingProblem = error.localizedDescription
+                }
+                guard selectionRevision == revision, settings == currentSettings, !Task.isCancelled else { return }
+            }
         }
-        snapshot = diagnostics
+        if let receipt = diagnostics.gitReceipt, let previous = snapshot, previous.gitReceipt == receipt,
+           previous.serverIngested == "ingested" {
+            diagnostics.serverIngested = previous.serverIngested
+        }
+        showDiagnostics(diagnostics, focusFirst: initial)
+        if let receipt = diagnostics.gitReceipt, diagnostics.serverIngested != "ingested" {
+            diagnostics.serverIngested = await service.checkServer(receipt)
+            guard selectionRevision == revision, settings == currentSettings, !Task.isCancelled else { return }
+            showDiagnostics(diagnostics)
+        }
+        if let receipt = diagnostics.gitReceipt, diagnostics.serverIngested == "ingested",
+           let origin = ConnectorSettings.origin(currentSettings.web.isEmpty ? receipt.origin : currentSettings.web) {
+            diagnostics.webState = await service.checkWeb(origin: origin, receipt: receipt)
+            guard selectionRevision == revision, settings == currentSettings, !Task.isCancelled else { return }
+            showDiagnostics(diagnostics)
+        }
         lastRead = .now
+    }
+
+    func refreshPendingLinks() async {
+        guard !checkingLinks, operation == nil, let snapshot else { return }
+        let waitingForCapture = snapshot.captureEnabled == true && snapshot.workerState == "running"
+            && snapshot.sessionBindingProblem == nil && (snapshot.activities ?? 0) == 0
+        let waitingForGit = !snapshot.gitConfirmed && Self.uploadAuthorized(snapshot.uploadState)
+        let waitingForServer = snapshot.gitReceipt != nil && snapshot.serverIngested == "pending"
+        guard waitingForCapture || waitingForGit || waitingForServer else { return }
+        await refresh(reloadSessions: session == nil)
+    }
+
+    private func showDiagnostics(_ diagnostics: FormSyDiagnostics, focusFirst: Bool = false) {
+        let prior = link(stage).tone
+        snapshot = diagnostics
+        if focusFirst || (prior != .good && link(stage).tone == .good) {
+            stage = LinkStage.allCases.first { link($0).tone != .good } ?? .web
+        }
+    }
+
+    private static func uploadAuthorized(_ state: String) -> Bool {
+        ["authorized_waiting_publication", "pending_git_upload", "git_confirmed"].contains(state)
     }
 
     func perform(_ label: String, refreshAfter: Bool = true, action: () async throws -> String) async {
@@ -255,7 +309,7 @@ final class ConnectorModel {
     func openNewChat() {
         guard let worktree, let url = codex.newChatURL(in: worktree.url) else { return }
         if NSWorkspace.shared.open(url) {
-            notice = "已在 Codex 打开工作树。发送第一条消息后，回到这里刷新会话与采集状态。"
+            notice = "已在 Codex 打开工作树。发送第一条消息后，这里会自动检查采集和绑定状态。"
         } else { problem = "系统无法打开 Codex。请先安装 ChatGPT 桌面应用并打开 Codex。" }
     }
 
@@ -289,13 +343,7 @@ final class ConnectorModel {
     }
 
     var webVerified: Bool {
-        webEvidenceKey.map { ConnectorSettings.defaults.bool(forKey: $0) } == true || snapshot?.webVerified == true
-    }
-
-    func confirmWeb() {
-        guard let key = webEvidenceKey else { return }
-        ConnectorSettings.defaults.set(true, forKey: key)
-        notice = "已记录你对本次 Git 提交的 Web 显示核验。"
+        webEvidenceKey.map { ConnectorSettings.defaults.bool(forKey: $0) } == true || snapshot?.webState == .verified
     }
 
     func link(_ item: LinkStage) -> LinkStatus {
@@ -305,27 +353,53 @@ final class ConnectorModel {
         switch item {
         case .capture:
             if data.cliVersion == nil { return .init(label: "缺少 CLI", detail: "安装 CLI 后检查本机采集", tone: .warning) }
-            if data.captureEnabled == false { return .init(label: "已暂停", detail: "本机已保存 \(data.activities ?? 0) 条活动", tone: .neutral) }
-            if data.workerState == "running", let count = data.activities, count > 0 {
+            if let count = data.activities, count > 0 {
                 return .init(label: "已有采集", detail: "这条会话的 \(count) 条活动已保存在本机", tone: .good)
             }
+            if data.captureEnabled == false { return .init(label: "已暂停", detail: "恢复采集后会自动检查新活动", tone: .warning) }
             return .init(label: data.workerState == "running" ? "等候活动" : "待核验", detail: "本机监听状态 · \(data.workerState)", tone: .warning)
         case .project:
             if let project = data.projectName ?? data.projectID {
-                if data.sessionBound { return .init(label: "已关联", detail: project, tone: .good) }
-                return .init(label: "等候会话绑定", detail: project, tone: .warning)
+                if data.projectVerified && data.sessionBound { return .init(label: "已关联", detail: project, tone: .good) }
+                if !data.projectVerified { return .init(label: "待验证项目", detail: project, tone: .warning) }
+                return .init(label: data.sessionBindingProblem == nil ? "等候会话绑定" : "绑定需处理", detail: project, tone: .warning)
+            }
+            if data.authState == "not_authenticated" {
+                return .init(label: "待登录", detail: "登录 FormSy 后自动查找匹配项目", tone: .warning)
+            }
+            if let candidates = data.matchingProjects {
+                return .init(label: candidates.isEmpty ? "待接入" : "待确认项目",
+                             detail: candidates.isEmpty ? "未找到匹配当前 Git 仓库的项目" : "已找到 \(candidates.count) 个匹配项目", tone: .warning)
             }
             return .init(label: "待绑定", detail: "选择匹配当前 Git 仓库的 FormSy 项目", tone: .warning)
         case .approval:
-            let confirmed = data.gitConfirmed || ["authorized_waiting_publication", "pending_git_upload", "git_confirmed"].contains(data.uploadState)
+            guard data.sessionBound, data.projectID != nil else {
+                return .init(label: "等待关联", detail: "会话与项目关联后检查授权", tone: .neutral)
+            }
+            let confirmed = data.gitConfirmed || Self.uploadAuthorized(data.uploadState)
             return .init(label: confirmed ? "已有授权" : "待授权", detail: confirmed ? "此会话已有上传范围或 Git 回执" : "可按范围选择已采集的活动", tone: confirmed ? .good : .neutral)
         case .git:
             return .init(label: data.gitConfirmed ? "Git 已确认" : "待 Git 回执", detail: data.gitOID ?? "等待对应 Git 流的远端提交", tone: data.gitConfirmed ? .good : .neutral)
         case .server:
-            let ingested = data.serverIngested == "ingested"
-            return .init(label: ingested ? "已入库" : data.gitConfirmed ? "待入库核验" : "等待 Git 回执", detail: "核对同一项目、连接、会话和 Git 提交", tone: ingested ? .good : .neutral)
+            switch data.serverIngested {
+            case "ingested": return .init(label: "已入库", detail: "Server 已确认本次 Git 提交", tone: .good)
+            case "pending": return .init(label: "等待入库", detail: "已查询 Server，将自动重查本次提交", tone: .neutral)
+            case "unavailable": return .init(label: "暂无法核验", detail: "未能读取 Server 回执，请检查登录或网络", tone: .warning)
+            case "mismatch": return .init(label: "回执不一致", detail: "Server 回执与当前会话或 Git 提交不匹配", tone: .warning)
+            default:
+                return .init(label: data.gitReceipt != nil && checkingLinks ? "检查中" : data.gitConfirmed ? "缺少核验信息" : "等待 Git 回执",
+                             detail: "取得完整 Git 回执后自动检查入库", tone: .neutral)
+            }
         case .web:
-            return .init(label: webVerified ? "已核验" : "待 Web 核验", detail: "打开同一 Web 会话并核对最新活动", tone: webVerified ? .good : .neutral)
+            guard data.serverIngested == "ingested" else {
+                return .init(label: "等待入库", detail: "Server 确认后自动检查 Web 会话", tone: .neutral)
+            }
+            if webVerified { return .init(label: "已核验", detail: "已核验本次提交的 Web 会话", tone: .good) }
+            switch data.webState {
+            case .loginRequired: return .init(label: "需网页登录", detail: "Web 接口可用，请用有项目权限的账号打开会话", tone: .warning)
+            case .unavailable: return .init(label: "Web 待核验", detail: "应用尚无法确认 Web 中的会话内容", tone: .warning)
+            default: return .init(label: "检查中", detail: "正在检查同一会话的 Web 可见性", tone: .neutral)
+            }
         }
     }
 }

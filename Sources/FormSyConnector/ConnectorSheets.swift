@@ -181,7 +181,15 @@ struct ProjectSheet: View {
         }
         .padding(22)
         .frame(width: 495)
-        .task { await load() }
+        .task {
+            if let matches = model.snapshot?.matchingProjects {
+                projects = matches
+                selected = matches.first?.id
+                loading = false
+            } else {
+                await load()
+            }
+        }
     }
 
     private func load() async {

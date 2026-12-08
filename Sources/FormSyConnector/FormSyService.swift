@@ -12,21 +12,35 @@ struct FormSyDiagnostics {
     var workerState = "not_checked"
     var sessionBound = false
     var sessionBindingState = "not_checked"
+    var sessionBindingProblem: String?
     var activities: Int?
     var projectID: String?
     var projectName: String?
+    var matchingProjects: [FormSyProject]?
+    var projectVerified = false
     var connectionID: String?
     var uploadState = "not_checked"
     var gitConfirmed = false
-    var gitConfirmedAt: String?
+    var gitReceipt: FormSyGitReceipt?
     var serverIngested = "not_checked"
-    var webVerified = false
+    var webState: FormSyWebState = .notChecked
     var remote: String?
     var gitOID: String?
     var formsySessionID: String?
     var repository: String?
     var serverOrigin: String?
     var notes = [String]()
+}
+
+struct FormSyGitReceipt: Equatable {
+    let origin: String
+    let serverID: String
+    let projectID: String
+    let connectionID: String
+    let sessionID: String
+    let streamID: String
+    let oid: String
+    let sequence: Int
 }
 
 struct FormSyProject: Identifiable, Decodable, Hashable {
@@ -148,7 +162,7 @@ struct FormSyService {
         return (origin.isEmpty ? [] : ["--server", origin]) + (allowLoopbackHTTP ? ["--allow-loopback-http"] : [])
     }
 
-    func diagnose(worktree: URL, sessionID: String? = nil, checkServer: Bool = false) async -> FormSyDiagnostics {
+    func diagnose(worktree: URL, sessionID: String? = nil, connectionID: String? = nil) async -> FormSyDiagnostics {
         var result = FormSyDiagnostics()
         guard let cli = Self.cli else {
             result.notes.append("未找到 FormSy CLI，可安装 CLI 和 SOP。")
@@ -162,8 +176,7 @@ struct FormSyService {
         async let project = observation(cli, ["doctor", "project", "--worktree", worktree.path, "--json"])
         async let config = observation(cli, ["config", "show"])
         async let auth = probeAuth(cli)
-        let captureArgs = ["capture", "status", "--repo", worktree.path] + (checkServer ? ["--check-server"] : [])
-        async let capture = observation(cli, captureArgs)
+        async let capture = observation(cli, ["capture", "status", "--repo", worktree.path])
 
         let versionInfo = await version
         let runtimeInfo = await runtime
@@ -199,6 +212,7 @@ struct FormSyService {
         if result.captureEnabled == nil, !captureFileExists { result.captureEnabled = false }
         result.workerState = captureInfo["worker"] as? String ?? (captureFileExists ? "unavailable" : "not_configured")
         if captureInfo["config_pending"] as? Bool == true { result.workerState = "config_pending" }
+        if authInfo.status == "verified" { result.matchingProjects = try? await projects(worktree: worktree) }
         if let projectID = result.projectID {
             let bound = await observation(cli, ["project", "show", "--json"], cwd: worktree)
             let receipt = bound["binding"] as? JSON ?? bound
@@ -208,8 +222,12 @@ struct FormSyService {
                 if let actualOrigin, let expectedOrigin, actualOrigin != expectedOrigin {
                     result.projectID = nil
                     result.notes.append("现有 Git 绑定属于另一台 FormSy Server。")
-                } else if let matches = try? await projects(worktree: worktree) {
-                    result.projectName = matches.first { $0.id == projectID }?.name
+                } else if let match = result.matchingProjects?.first(where: { $0.id == projectID }) {
+                    result.projectName = match.name
+                    if let instance = authInfo.document["server_id"] as? String {
+                        result.projectVerified = actualOrigin != nil && actualOrigin == expectedOrigin
+                            && receipt["server_id"] as? String == instance
+                    }
                 }
             }
         }
@@ -233,32 +251,25 @@ struct FormSyService {
             result.formsySessionID = row["session_id"] as? String
             result.uploadState = row["upload_state"] as? String ?? "not_checked"
             result.gitConfirmed = row["git_confirmed"] as? Bool ?? false
-            result.gitConfirmedAt = row["last_git_confirmed_at"] as? String
-            result.serverIngested = row["server_ingested"] as? String ?? "not_checked"
-            let receipts = row["server_receipts"] as? [JSON] ?? []
-            if let receipt = receipts.first(where: { ["ingested", "server_ingested"].contains($0["status"] as? String ?? "") }) ?? receipts.first {
-                result.gitOID = receipt["expected_oid"] as? String ?? receipt["oid"] as? String
-                result.connectionID = (receipt["scope"] as? JSON)?["connection_id"] as? String
-                    ?? receipt["connection_id"] as? String
-            }
+            if connectionID != nil { result.gitConfirmed = false }
         } else if sessionID != nil, !captureInfo.isEmpty {
             result.sessionBindingState = "not_collected"
         }
-        if let sessionID, result.sessionBound, result.gitOID == nil || (checkServer && result.serverIngested == "not_checked") {
+        if let sessionID, result.sessionBound {
             await readStandaloneReceipt(cli, sessionID: sessionID, worktree: worktree,
                                         serverID: authInfo.document["server_id"] as? String,
-                                        checkServer: checkServer, result: &result)
+                                        connectionID: connectionID, result: &result)
         }
         return result
     }
 
     private func readStandaloneReceipt(_ cli: URL, sessionID: String, worktree: URL, serverID: String?,
-                                       checkServer: Bool, result: inout FormSyDiagnostics) async {
+                                       connectionID: String?, result: inout FormSyDiagnostics) async {
         guard let state = try? Self.statePath(sessionID), let project = result.projectID else { return }
         let upload = await observation(cli, ["upload-status", "--state", state, "--source-session", sessionID,
                                              "--capture-repo", worktree.path], cwd: worktree)
         guard let consent = upload["consent"] as? JSON, consent["source_session_id"] as? String == sessionID else { return }
-        if !result.gitConfirmed, upload["upload_revoked"] as? Bool != true {
+        if !result.gitConfirmed, connectionID == nil, upload["upload_revoked"] as? Bool != true {
             result.uploadState = "authorized_waiting_publication"
         }
         let all = upload["confirmed_receipts"] as? [JSON] ?? []
@@ -266,6 +277,7 @@ struct FormSyService {
             guard item["status"] as? String == "git_confirmed", let scope = item["scope"] as? JSON,
                   scope["project_id"] as? String == project, let instance = serverID else { return false }
             return scope["server_id"] as? String == instance
+                && (connectionID == nil || scope["connection_id"] as? String == connectionID)
         }.max { ($0["confirmed_at"] as? String ?? "") < ($1["confirmed_at"] as? String ?? "") }
         guard let confirmed, let scope = confirmed["scope"] as? JSON,
               let connection = scope["connection_id"] as? String, Self.identifier(connection),
@@ -274,20 +286,32 @@ struct FormSyService {
               let sequence = confirmed["stream_sequence"] as? Int, sequence > 0 else { return }
         result.gitConfirmed = true
         result.gitOID = oid
-        result.gitConfirmedAt = confirmed["confirmed_at"] as? String
         result.connectionID = connection
         result.uploadState = upload["upload_revoked"] as? Bool == true ? "revoked" : "git_confirmed"
         let stream = String(ref.dropFirst("refs/formsy/streams/".count))
-        guard checkServer, let instance = serverID, let origin = result.serverOrigin,
-              let nativeSession = result.formsySessionID, Self.identifier(stream) else { return }
-        let receipt = await observation(cli, ["native", "stream-receipt", "--server", origin,
-            "--expected-server-id", instance, "--project", project, "--connection", connection,
-            "--session", nativeSession, "--stream", stream, "--expected-oid", oid, "--expected-sequence", String(sequence)]
-            + (allowLoopbackHTTP ? ["--allow-loopback-http"] : []))
-        if receipt["status"] as? String == "server_ingested", receipt["expected_oid"] as? String == oid,
-           receipt["expected_sequence"] as? Int == sequence, receipt["session_id"] as? String == nativeSession,
-           receipt["connection_id"] as? String == connection {
-            result.serverIngested = "ingested"
+        guard let instance = serverID, let origin = result.serverOrigin, ConnectorSettings.origin(origin) != nil,
+              Self.identifier(project), let nativeSession = result.formsySessionID,
+              Self.identifier(nativeSession), Self.identifier(stream) else { return }
+        result.gitReceipt = .init(origin: origin, serverID: instance, projectID: project, connectionID: connection,
+                                  sessionID: nativeSession, streamID: stream, oid: oid, sequence: sequence)
+    }
+
+    func checkServer(_ expected: FormSyGitReceipt) async -> String {
+        guard let cli = Self.cli else { return "unavailable" }
+        let receipt = await observation(cli, ["native", "stream-receipt", "--server", expected.origin,
+            "--expected-server-id", expected.serverID, "--project", expected.projectID, "--connection", expected.connectionID,
+            "--session", expected.sessionID, "--stream", expected.streamID, "--expected-oid", expected.oid,
+            "--expected-sequence", String(expected.sequence)] + (allowLoopbackHTTP ? ["--allow-loopback-http"] : []))
+        guard receipt["server_origin"] as? String == expected.origin, receipt["server_id"] as? String == expected.serverID,
+              receipt["project_id"] as? String == expected.projectID, receipt["connection_id"] as? String == expected.connectionID,
+              receipt["session_id"] as? String == expected.sessionID, receipt["stream_id"] as? String == expected.streamID,
+              receipt["expected_oid"] as? String == expected.oid, receipt["expected_sequence"] as? Int == expected.sequence else {
+            return receipt.isEmpty ? "unavailable" : "mismatch"
+        }
+        switch receipt["status"] as? String {
+        case "server_ingested": return "ingested"
+        case "pending", "not_found": return "pending"
+        default: return "unavailable"
         }
     }
 

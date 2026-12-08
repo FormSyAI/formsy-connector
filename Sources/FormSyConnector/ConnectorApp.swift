@@ -146,6 +146,14 @@ struct ConnectorView: View {
         }
         .task(id: model.settings.server) { await model.refreshAccount() }
         .task { await model.checkUpdates() }
+        .task(id: phase) {
+            guard phase == .active else { return }
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(15)) }
+                catch { return }
+                await model.refreshPendingLinks()
+            }
+        }
         .onChange(of: phase) { _, next in
             if next == .active, model.operation == nil {
                 Task { await model.checkUpdates() }
@@ -384,6 +392,9 @@ struct ConnectorView: View {
             HStack {
                 Text("连接链路").font(.headline)
                 Spacer()
+                if model.checkingLinks {
+                    ProgressView().controlSize(.small).accessibilityLabel("正在自动检查链路")
+                }
                 if let chat = model.session {
                     Button { model.open(chat) } label: { Image(systemName: "arrow.up.right.square") }
                         .buttonStyle(.borderless).help("在 Codex 打开所选会话")
@@ -433,8 +444,17 @@ struct ConnectorView: View {
                     Button("检查安装与采集") { sheet = .setup }
                 case .project:
                     facts([("工作树", model.worktree?.name ?? "—"), ("Git 仓库", info.repository ?? info.remote ?? "尚未读取"), ("项目", info.projectName ?? info.projectID ?? "未关联"), ("会话绑定", model.session == nil ? "未选择会话" : info.sessionBound ? "已绑定" : "待核验")])
-                    if info.projectID == nil { Button("绑定 FormSy 项目…") { sheet = .project } }
-                    if info.sessionBindingState == "awaiting_binding", let tree = model.worktree, let chat = model.session {
+                    if info.projectID == nil {
+                        if info.authState == "not_authenticated" {
+                            Button("登录 FormSy") { Task { await model.login() } }
+                        } else {
+                            Button("查看匹配项目…") { sheet = .project }
+                        }
+                    } else if info.sessionBindingState == "awaiting_binding", let tree = model.worktree,
+                              let chat = model.session, !model.checkingLinks {
+                        if let problem = info.sessionBindingProblem {
+                            Text(problem).font(.caption).foregroundStyle(.secondary)
+                        }
                         Button("绑定所选会话") {
                             Task {
                                 await model.perform("正在关联当前会话") {
@@ -444,23 +464,20 @@ struct ConnectorView: View {
                             }
                         }
                     } else if !info.sessionBound {
-                        Text("发送第一条 Codex 消息后，刷新这里查看采集和绑定结果。")
+                        Text("发送第一条 Codex 消息后，应用会自动检查采集和绑定。")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 case .approval:
                     facts([("FormSy 账号", info.account ?? info.authState), ("上传状态", info.uploadState), ("会话", model.session?.title ?? "未选择")])
-                    Button("选择要上传的活动…") { sheet = .upload }.disabled(model.session == nil)
+                    Button("选择要上传的活动…") { sheet = .upload }.disabled(!info.sessionBound || info.projectID == nil)
                 case .git:
                     facts([("连接", info.connectionID ?? "待配置"), ("Git 提交", info.gitOID ?? "等待回执")])
-                    Button("刷新 Git 状态") { Task { await model.refresh(reloadSessions: false) } }
                 case .server:
-                    facts([("入库", info.serverIngested), ("Git 提交", info.gitOID ?? "等待回执")])
-                    Button("核对 Server 回执") { Task { await model.refresh(reloadSessions: false, checkServer: true) } }
+                    facts([("入库", model.link(.server).label), ("Git 提交", info.gitOID ?? "等待回执")])
                 case .web:
-                    facts([("Web 会话", info.formsySessionID ?? "等待入库"), ("核验", model.webVerified ? "已核验本次提交" : "尚未核验")])
+                    facts([("Web 会话", info.formsySessionID ?? "等待入库"), ("核验", model.link(.web).label)])
                     if let link = model.webSessionURL {
                         Link("打开 FormSy Web 会话", destination: link)
-                        if !model.webVerified { Button("我已核对本次消息") { model.confirmWeb() }.disabled(info.gitOID == nil) }
                     }
                 }
             } else {
