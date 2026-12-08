@@ -242,12 +242,13 @@ final class ConnectorModel {
         } catch { problem = error.localizedDescription }
     }
 
-    func openRepository(at url: URL) async throws {
+    func openRepository(at url: URL, rememberAccess: Bool = true) async throws {
+        repositoryAccess.restore(url)
         let candidates = try await codex.worktrees(in: url)
         guard let primary = candidates.first else { throw ConnectorError.message("没有找到可用的 Git 工作树。") }
         let canonical = url.resolvingSymlinksInPath().standardizedFileURL.path
         let selected = candidates.first { $0.id == canonical }
-        repositoryAccess.remember(url)
+        if rememberAccess { repositoryAccess.remember(url) }
         if primaryWorktreeID != primary.id || settings.repositoryPath.isEmpty || selected?.id == primary.id {
             settings.repositoryPath = url.path
         }
@@ -700,7 +701,8 @@ final class ConnectorModel {
         let path = origin.appendingPathComponent("projects").appendingPathComponent(projectID)
             .appendingPathComponent("sessions").appendingPathComponent(sessionID)
         var link = URLComponents(url: path, resolvingAgainstBaseURL: false)
-        link?.queryItems = [.init(name: "source", value: "native"), .init(name: "connection", value: connectionID)]
+        link?.queryItems = [.init(name: "source", value: "native"), .init(name: "connection", value: connectionID),
+                            .init(name: "view", value: "reading")]
         return link?.url
     }
 

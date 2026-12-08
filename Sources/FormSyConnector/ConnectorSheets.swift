@@ -3,6 +3,56 @@ import ServiceManagement
 import SwiftUI
 
 @MainActor
+struct CodexWorktreesSheet: View {
+    let worktrees: [CodexWorktree]
+    let open: (CodexWorktree) async throws -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @ConnectorState private var opening = false
+    @ConnectorState private var problem: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Codex 工作树").font(.title2.weight(.semibold))
+            ScrollView {
+                VStack(alignment: .leading, spacing: 5) {
+                    ForEach(worktrees) { tree in
+                        Button {
+                            Task {
+                                opening = true
+                                defer { opening = false }
+                                do {
+                                    try await open(tree)
+                                    dismiss()
+                                } catch { problem = error.localizedDescription }
+                            }
+                        } label: {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(tree.name).font(.callout.weight(.semibold))
+                                Text(tree.url.path).font(.caption).foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(8)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .frame(maxHeight: 360)
+            if let problem { Text(problem).font(.callout).foregroundStyle(.red) }
+            HStack {
+                Spacer()
+                Button("关闭", role: .cancel) { dismiss() }
+            }
+        }
+        .padding(20)
+        .frame(width: 550)
+        .disabled(opening)
+    }
+}
+
+@MainActor
 struct SettingsSheet: View {
     let model: ConnectorModel
     @Environment(\.dismiss) private var dismiss

@@ -40,6 +40,54 @@ struct CodexService {
         }
     }
 
+    func codexWorktrees() async throws -> [CodexWorktree] {
+        let candidates = try Self.managedWorktrees(in: FormSyService.codexHome.appendingPathComponent("worktrees", isDirectory: true))
+        guard !candidates.isEmpty, executable != nil else { return candidates }
+        do {
+            return try await withServer { server in
+                try candidates.filter { tree in
+                    let result = try server.request("thread/attachmentOwner/list", params: [
+                        "attachmentType": "worktree", "identityKey": tree.id, "archived": false, "limit": 1,
+                    ])
+                    guard let owners = result["data"] as? [[String: Any]] else {
+                        throw CodexServiceError.invalidResponse
+                    }
+                    return !owners.isEmpty
+                }
+            }
+        } catch CodexServiceError.rpc(_, -32601) {
+            // Earlier Codex builds can still discover Git folders in their managed worktree directory.
+            return candidates
+        }
+    }
+
+    private static func managedWorktrees(in root: URL) throws -> [CodexWorktree] {
+        let files = FileManager.default
+        guard files.fileExists(atPath: root.path) else { return [] }
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
+        func directories(in folder: URL) throws -> [URL] {
+            try files.contentsOfDirectory(at: folder, includingPropertiesForKeys: Array(keys), options: .skipsHiddenFiles)
+                .filter { child in
+                    guard let info = try? child.resourceValues(forKeys: keys) else { return false }
+                    return info.isDirectory == true && info.isSymbolicLink != true
+                }
+        }
+
+        var candidates: [CodexWorktree] = []
+        for folder in try directories(in: root) {
+            let family = files.fileExists(atPath: folder.appendingPathComponent(".git").path)
+                ? [folder] : (try? directories(in: folder)) ?? []
+            for child in family where files.fileExists(atPath: child.appendingPathComponent(".git").path) {
+                let url = directory(child.path)
+                candidates.append(.init(url: url, name: url.lastPathComponent, branch: nil))
+            }
+        }
+        return candidates.sorted {
+            let order = $0.name.localizedStandardCompare($1.name)
+            return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
+        }
+    }
+
     func sessions(in worktree: URL) async throws -> [CodexSession] {
         let originalPath = worktree.standardizedFileURL.path
         let canonicalPath = Self.directory(originalPath).path

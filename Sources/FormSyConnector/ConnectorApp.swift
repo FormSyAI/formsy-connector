@@ -40,6 +40,8 @@ struct ConnectorApp: App {
 enum ConnectorSheet: Identifiable {
     case settings, setup, project, upload, rename(CodexSession)
     case projectTrace(FormSyProjectScope, CodexWorktree)
+    case codexWorktrees([CodexWorktree])
+    case newWorktree(CodexWorktree)
 
     var id: String {
         switch self {
@@ -49,22 +51,14 @@ enum ConnectorSheet: Identifiable {
         case .projectTrace(let project, _): "project-trace:\(project.tracePreferenceKey)"
         case .upload: "upload"
         case .rename(let session): "rename:\(session.id)"
+        case .codexWorktrees: "codex-worktrees"
+        case .newWorktree(let tree): "create-worktree:\(tree.id)"
         }
     }
 }
 
-private enum ConnectorAppearance: String, CaseIterable, Identifiable {
+private enum ConnectorAppearance: String {
     case system, light, dark
-
-    var id: Self { self }
-
-    var title: String {
-        switch self {
-        case .system: "跟随系统"
-        case .light: "日间模式"
-        case .dark: "夜间模式"
-        }
-    }
 
     var colorScheme: ColorScheme? {
         switch self {
@@ -105,6 +99,7 @@ struct ConnectorView: View {
     let model: ConnectorModel
     @ConnectorState private var sheet: ConnectorSheet?
     @ConnectorState private var didLoadWorkspace = false
+    @ConnectorState private var readingCodexWorktrees = false
     @AppStorage("appearance", store: ConnectorSettings.defaults) private var appearance = ConnectorAppearance.system
     @Environment(\.scenePhase) private var phase
     @Environment(\.colorScheme) private var colorScheme
@@ -159,6 +154,16 @@ struct ConnectorView: View {
             case .projectTrace(let project, let tree): ProjectTraceSheet(model: model, project: project, worktree: tree)
             case .upload: UploadSheet(model: model)
             case .rename(let session): RenameSheet(model: model, session: session)
+            case .codexWorktrees(let trees):
+                CodexWorktreesSheet(worktrees: trees) { tree in
+                    try await model.openRepository(at: tree.url, rememberAccess: false)
+                }
+            case .newWorktree(let tree):
+                NewWorktreeSheet(worktree: tree) { branch in
+                    let created = try await model.codex.createWorktree(from: tree, branch: branch)
+                    try await model.openRepository(at: created.url, rememberAccess: false)
+                    model.notice = "已创建并打开工作树「\(branch)」。"
+                }
             }
         }
         .alert("FormSy Connector", isPresented: Binding(get: { model.problem != nil }, set: { if !$0 { model.problem = nil } })) {
@@ -201,14 +206,31 @@ struct ConnectorView: View {
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 13) {
             wordmark.padding(.vertical, 4)
-            Button { Task { await model.chooseRepository() } } label: {
-                Label("打开 Git 仓库…", systemImage: "folder.badge.plus").frame(maxWidth: .infinity, alignment: .leading)
+            VStack(spacing: 6) {
+                Button { Task { await model.chooseRepository() } } label: {
+                    Label("打开 Git 仓库…", systemImage: "folder.badge.plus").frame(maxWidth: .infinity, alignment: .leading)
+                }
+                Button { Task { await readCodexWorktrees() } } label: {
+                    Label(readingCodexWorktrees ? "正在读取 Codex…" : "读取 Codex 工作树", systemImage: "arrow.down.folder")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
-            .disabled(model.operation != nil)
+            .disabled(model.operation != nil || readingCodexWorktrees)
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("工作树").font(.caption.weight(.semibold)).foregroundStyle(.secondary).padding(.top, 5)
+                    HStack {
+                        Text("工作树").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                        Spacer()
+                        Button {
+                            if let tree = model.worktree { sheet = .newWorktree(tree) }
+                        } label: { Image(systemName: "plus") }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("新建工作树")
+                        .help("从当前工作树创建 Git 工作树")
+                        .disabled(model.worktree == nil || model.operation != nil)
+                    }
+                    .padding(.top, 5)
                     ForEach(model.worktrees) { tree in
                         Button { Task { await model.selectWorktree(tree) } } label: {
                             let kind = tree.id == model.primaryWorktreeID ? "主工作树" : "链接工作树"
@@ -360,13 +382,12 @@ struct ConnectorView: View {
         HStack(spacing: 11) {
             Label("连接诊断", systemImage: "point.3.connected.trianglepath.dotted").font(.headline)
             Spacer()
-            Menu {
-                Picker("外观", selection: $appearance) {
-                    ForEach(ConnectorAppearance.allCases) { option in Text(option.title).tag(option) }
-                }
-            } label: {
-                Label("外观", systemImage: colorScheme == .dark ? "moon" : "sun.max")
+            let targetAppearance = colorScheme == .dark ? "切换到日间模式" : "切换到夜间模式"
+            Button { appearance = colorScheme == .dark ? .light : .dark } label: {
+                Image(systemName: colorScheme == .dark ? "sun.max" : "moon")
             }
+            .accessibilityLabel(targetAppearance)
+            .help(targetAppearance)
             Button { sheet = .setup } label: { Label("组件状态", systemImage: "shippingbox") }
             if model.worktree != nil {
                 Button { Task { await model.reconnect() } } label: { Label("重新连接", systemImage: "arrow.clockwise.circle") }
@@ -378,6 +399,21 @@ struct ConnectorView: View {
                 .disabled(model.worktree == nil || model.operation != nil)
         }
         .padding(.horizontal, 20).padding(.vertical, 12)
+    }
+
+    private func readCodexWorktrees() async {
+        readingCodexWorktrees = true
+        defer { readingCodexWorktrees = false }
+        do {
+            let trees = try await model.codex.codexWorktrees()
+            if trees.count == 1, let tree = trees.first {
+                try await model.openRepository(at: tree.url, rememberAccess: false)
+            } else if trees.isEmpty {
+                model.notice = "没有找到 Codex 正在追踪的工作树。"
+            } else {
+                sheet = .codexWorktrees(trees)
+            }
+        } catch { model.problem = error.localizedDescription }
     }
 
     private var hero: some View {
@@ -547,7 +583,7 @@ struct ConnectorView: View {
                 case .web:
                     facts([("Web 会话", info.formsySessionID ?? "等待入库"), ("核验", model.link(.web).label)])
                     if let link = model.webSessionURL {
-                        Link("打开 FormSy Web 会话", destination: link)
+                        Link("打开全部会话轮次", destination: link)
                     }
                 }
             } else {
