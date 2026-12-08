@@ -17,9 +17,11 @@ struct FormSyDiagnostics {
     var projectID: String?
     var projectName: String?
     var matchingProjects: [FormSyProject]?
-    var projectVerified = false
+    var projectScope: FormSyProjectScope?
+    var projectVerified: Bool { projectScope != nil }
     var connectionID: String?
     var uploadState = "not_checked"
+    var uploadEvidenceUnavailable = false
     var gitConfirmed = false
     var gitReceipt: FormSyGitReceipt?
     var serverIngested = "not_checked"
@@ -29,10 +31,11 @@ struct FormSyDiagnostics {
     var formsySessionID: String?
     var repository: String?
     var serverOrigin: String?
+    var serverInstanceID: String?
     var notes = [String]()
 }
 
-struct FormSyGitReceipt: Equatable {
+struct FormSyGitReceipt: Codable, Equatable {
     let origin: String
     let serverID: String
     let projectID: String
@@ -87,6 +90,34 @@ struct FormSyUploadTarget: Equatable {
     let repositoryURL: String
     let visibility: String
     let connectionID: String
+}
+
+enum FormSyUploadSelection: Sendable {
+    case all
+    case selected([String])
+
+    var includesAll: Bool {
+        if case .all = self { return true }
+        return false
+    }
+
+    func validatedIDs() throws -> [String] {
+        guard case .selected(let selection) = self else { return [] }
+        let ids = Array(Set(selection)).sorted()
+        guard !ids.isEmpty, ids.count <= 100,
+              ids.allSatisfy({ $0.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil }) else {
+            throw FormSyFailure.message("请选择 1 到 100 条有效活动。")
+        }
+        return ids
+    }
+
+    func historyArguments(revision: String, keyPrefix: String) throws -> [String] {
+        let ids = try validatedIDs()
+        let choice = includesAll ? ["--all"] : ["--activity-ids", ids.joined(separator: ",")]
+        let key = includesAll ? "\(revision):all" : revision + ids.joined()
+        let hash = SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
+        return ["--consent-revision", revision, "--id", "\(keyPrefix)-\(hash)", "--approve-history", "--allow-upload"] + choice
+    }
 }
 
 enum FormSyFailure: LocalizedError {
@@ -162,7 +193,7 @@ struct FormSyService {
         return (origin.isEmpty ? [] : ["--server", origin]) + (allowLoopbackHTTP ? ["--allow-loopback-http"] : [])
     }
 
-    func diagnose(worktree: URL, sessionID: String? = nil, connectionID: String? = nil) async -> FormSyDiagnostics {
+    func diagnose(worktree: URL, sessionID: String? = nil, traceConnections: [String: String] = [:]) async -> FormSyDiagnostics {
         var result = FormSyDiagnostics()
         guard let cli = Self.cli else {
             result.notes.append("未找到 FormSy CLI，可安装 CLI 和 SOP。")
@@ -176,24 +207,13 @@ struct FormSyService {
         async let project = observation(cli, ["doctor", "project", "--worktree", worktree.path, "--json"])
         async let config = observation(cli, ["config", "show"])
         async let auth = probeAuth(cli)
-        async let capture = observation(cli, ["capture", "status", "--repo", worktree.path])
+        async let capture = captureObservations(cli, worktree: worktree, sessionID: sessionID)
 
         let versionInfo = await version
         let runtimeInfo = await runtime
         let kit = await doctor
         let workspaceIdentity = await identity
         let projectInfo = await project
-        let liveCapture = await capture
-        var captureInfo = liveCapture.isEmpty ? await captureFallback(cli, worktree: worktree, sessionID: sessionID) : liveCapture
-        if let sessionID, let rows = captureInfo["session_diagnostics"] as? [String: JSON],
-           rows[sessionID]?["upload_state"] as? String == "state_unavailable" {
-            let fallback = await captureFallback(cli, worktree: worktree, sessionID: sessionID)
-            if let local = (fallback["session_diagnostics"] as? [String: JSON])?[sessionID] {
-                var corrected = rows
-                corrected[sessionID] = local
-                captureInfo["session_diagnostics"] = corrected
-            }
-        }
         let authInfo = await auth
         let cliConfig = await config
 
@@ -207,11 +227,10 @@ struct FormSyService {
         result.account = authInfo.document["login"] as? String
         result.serverOrigin = authInfo.document["origin"] as? String
             ?? (server.isEmpty ? (cliConfig["config"] as? JSON)?["server"] as? String : server)
-        result.captureEnabled = captureInfo["enabled"] as? Bool
-        let captureFileExists = FileManager.default.fileExists(atPath: Self.captureConfig.path)
-        if result.captureEnabled == nil, !captureFileExists { result.captureEnabled = false }
-        result.workerState = captureInfo["worker"] as? String ?? (captureFileExists ? "unavailable" : "not_configured")
-        if captureInfo["config_pending"] as? Bool == true { result.workerState = "config_pending" }
+        if authInfo.status == "verified", let instance = authInfo.document["server_id"] as? String,
+           UUID(uuidString: instance) != nil {
+            result.serverInstanceID = instance
+        }
         if authInfo.status == "verified" { result.matchingProjects = try? await projects(worktree: worktree) }
         if let projectID = result.projectID {
             let bound = await observation(cli, ["project", "show", "--json"], cwd: worktree)
@@ -224,9 +243,9 @@ struct FormSyService {
                     result.notes.append("现有 Git 绑定属于另一台 FormSy Server。")
                 } else if let match = result.matchingProjects?.first(where: { $0.id == projectID }) {
                     result.projectName = match.name
-                    if let instance = authInfo.document["server_id"] as? String {
-                        result.projectVerified = actualOrigin != nil && actualOrigin == expectedOrigin
-                            && receipt["server_id"] as? String == instance
+                    if let instance = result.serverInstanceID,
+                       actualOrigin != nil, actualOrigin == expectedOrigin, receipt["server_id"] as? String == instance {
+                        result.projectScope = FormSyProjectScope(serverID: instance, projectID: projectID)
                     }
                 }
             }
@@ -238,9 +257,82 @@ struct FormSyService {
         if kit["installed"] as? Bool != true {
             result.notes.append("Codex FormSy Development Kit 未就绪。")
         }
-        var sessionRow = sessionID.flatMap { (captureInfo["session_diagnostics"] as? [String: JSON])?[$0] }
-        if let sessionID, sessionRow == nil, result.captureEnabled == true, !liveCapture.isEmpty {
+        _ = await readLocalDiagnostics(cli, capture: await capture, worktree: worktree, sessionID: sessionID,
+                                       traceConnections: traceConnections, result: &result)
+        return result
+    }
+
+    func refreshLocalDiagnostics(worktree: URL, sessionID: String?, traceConnections: [String: String],
+                                 using verified: FormSyDiagnostics) async -> FormSyDiagnostics? {
+        guard let cli = Self.cli else { return nil }
+        var result = verified
+        result.captureEnabled = nil
+        result.workerState = "not_checked"
+        result.sessionBound = false
+        result.sessionBindingState = "not_checked"
+        result.sessionBindingProblem = nil
+        result.activities = nil
+        result.formsySessionID = nil
+        result.connectionID = nil
+        result.uploadState = "not_checked"
+        result.uploadEvidenceUnavailable = false
+        result.gitConfirmed = false
+        result.gitReceipt = nil
+        result.gitOID = nil
+        result.serverIngested = "not_checked"
+        result.webState = .notChecked
+        let capture = await captureObservations(cli, worktree: worktree, sessionID: sessionID)
+        guard await readLocalDiagnostics(cli, capture: capture, worktree: worktree, sessionID: sessionID,
+                                         traceConnections: traceConnections, result: &result) else { return nil }
+        return result
+    }
+
+    private func captureObservations(_ cli: URL, worktree: URL, sessionID: String?) async -> (scoped: JSON, fallback: JSON) {
+        let fallback = await captureFallback(cli, worktree: worktree, sessionID: sessionID)
+        if let sessionID, fallback["worker"] as? String == "running",
+           Self.scopedSession(in: fallback, source: sessionID, worktree: worktree) != nil {
+            return (fallback, fallback)
+        }
+        return (await observation(cli, ["capture", "status", "--repo", worktree.path]), fallback)
+    }
+
+    private func readLocalDiagnostics(_ cli: URL, capture: (scoped: JSON, fallback: JSON), worktree: URL, sessionID: String?,
+                                      traceConnections: [String: String], result: inout FormSyDiagnostics) async -> Bool {
+        let captureInfo = capture.scoped.isEmpty ? capture.fallback : capture.scoped
+        let captureFileExists = FileManager.default.fileExists(atPath: Self.captureConfig.path)
+        var captureAvailable = !capture.scoped.isEmpty || !captureFileExists
+        if capture.scoped.isEmpty, captureInfo["worker"] as? String != "unconfirmed", !captureInfo.isEmpty {
+            captureAvailable = true
+        }
+        result.captureEnabled = captureInfo["enabled"] as? Bool
+        if result.captureEnabled == nil, !captureFileExists { result.captureEnabled = false }
+        result.workerState = captureInfo["worker"] as? String ?? (captureFileExists ? "unavailable" : "not_configured")
+        if captureInfo["config_pending"] as? Bool == true { result.workerState = "config_pending" }
+        let connectionID = result.projectScope.flatMap { traceConnections[$0.tracePreferenceKey] }
+        var sessionRow = sessionID.flatMap { Self.scopedSession(in: captureInfo, source: $0, worktree: worktree) }
+        if let sessionID, !capture.scoped.isEmpty {
+            if let row = sessionRow, row["upload_state"] as? String == "state_unavailable" {
+                if Self.transientLocalState(row["state_error"] as? String) {
+                    sessionRow = Self.scopedSession(in: capture.fallback, source: sessionID, worktree: worktree)
+                        ?? Self.boundScopedSnapshot(in: capture.scoped, source: sessionID, row: row)
+                } else {
+                    sessionRow = nil
+                }
+                if sessionRow == nil { captureAvailable = false }
+            } else if sessionRow == nil {
+                let rejectedRow = (capture.scoped["session_diagnostics"] as? [String: JSON])?[sessionID] != nil
+                let gap = (capture.scoped["session_scope_errors"] as? [String: String])?[sessionID]
+                if !rejectedRow, gap == nil || Self.transientLocalState(gap) {
+                    sessionRow = Self.scopedSession(in: capture.fallback, source: sessionID, worktree: worktree)
+                    if gap != nil, sessionRow == nil { captureAvailable = false }
+                } else {
+                    captureAvailable = false
+                }
+            }
+        }
+        if let sessionID, captureAvailable, sessionRow == nil, result.captureEnabled == true, !capture.scoped.isEmpty {
             let localStatus = await observation(cli, ["capture", "status"])
+            if localStatus.isEmpty { captureAvailable = false }
             sessionRow = Self.pendingRegistration(in: localStatus, source: sessionID, worktree: worktree)
         }
         if let sessionID, let row = sessionRow {
@@ -256,19 +348,41 @@ struct FormSyService {
             result.sessionBindingState = "not_collected"
         }
         if let sessionID, result.sessionBound {
-            await readStandaloneReceipt(cli, sessionID: sessionID, worktree: worktree,
-                                        serverID: authInfo.document["server_id"] as? String,
-                                        connectionID: connectionID, result: &result)
+            let uploadAvailable = await readStandaloneReceipt(cli, sessionID: sessionID, worktree: worktree,
+                                                               worktreeID: sessionRow?["worktree_id"] as? String,
+                                                               connectionID: connectionID, result: &result)
+            return captureAvailable && (uploadAvailable || result.uploadEvidenceUnavailable)
         }
-        return result
+        return captureAvailable
     }
 
-    private func readStandaloneReceipt(_ cli: URL, sessionID: String, worktree: URL, serverID: String?,
-                                       connectionID: String?, result: inout FormSyDiagnostics) async {
-        guard let state = try? Self.statePath(sessionID), let project = result.projectID else { return }
-        let upload = await observation(cli, ["upload-status", "--state", state, "--source-session", sessionID,
-                                             "--capture-repo", worktree.path], cwd: worktree)
-        guard let consent = upload["consent"] as? JSON, consent["source_session_id"] as? String == sessionID else { return }
+    private func readStandaloneReceipt(_ cli: URL, sessionID: String, worktree: URL,
+                                       worktreeID: String?, connectionID: String?, result: inout FormSyDiagnostics) async -> Bool {
+        guard let project = result.projectID else { return true }
+        guard Self.identifier(sessionID) else { return false }
+        guard let state = try? Self.statePath(sessionID) else {
+            result.uploadEvidenceUnavailable = true
+            return false
+        }
+        let serverID = result.serverInstanceID ?? result.projectScope?.serverID
+        let args = ["upload-status", "--state", state, "--source-session", sessionID, "--capture-repo", worktree.path]
+        let timeout: TimeInterval = result.projectVerified ? 3 : 19
+        guard let output = try? await CommandRunner.run(cli, args, cwd: worktree, environment: Self.environment, timeout: timeout) else {
+            result.uploadEvidenceUnavailable = !Task.isCancelled
+            return false
+        }
+        guard output.status == 0 else {
+            let reason = String(decoding: output.stderr, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            result.uploadEvidenceUnavailable = Self.transientLocalState(reason)
+            return false
+        }
+        let upload = try? Self.document(output.stdout)
+        guard let upload, !upload.isEmpty else {
+            result.uploadEvidenceUnavailable = output.stdout.isEmpty || upload?.isEmpty == true
+            return false
+        }
+        guard let consent = upload["consent"] as? JSON else { return true }
+        guard consent["source_session_id"] as? String == sessionID else { return false }
         if !result.gitConfirmed, connectionID == nil, upload["upload_revoked"] as? Bool != true {
             result.uploadState = "authorized_waiting_publication"
         }
@@ -277,13 +391,14 @@ struct FormSyService {
             guard item["status"] as? String == "git_confirmed", let scope = item["scope"] as? JSON,
                   scope["project_id"] as? String == project, let instance = serverID else { return false }
             return scope["server_id"] as? String == instance
+                && (worktreeID == nil || scope["worktree_id"] as? String == worktreeID)
                 && (connectionID == nil || scope["connection_id"] as? String == connectionID)
         }.max { ($0["confirmed_at"] as? String ?? "") < ($1["confirmed_at"] as? String ?? "") }
         guard let confirmed, let scope = confirmed["scope"] as? JSON,
               let connection = scope["connection_id"] as? String, Self.identifier(connection),
               let reference = confirmed["reference"] as? JSON, let oid = reference["oid"] as? String, Self.gitObjectID(oid),
               let ref = reference["ref"] as? String, ref.hasPrefix("refs/formsy/streams/"),
-              let sequence = confirmed["stream_sequence"] as? Int, sequence > 0 else { return }
+              let sequence = confirmed["stream_sequence"] as? Int, sequence > 0 else { return true }
         result.gitConfirmed = true
         result.gitOID = oid
         result.connectionID = connection
@@ -291,9 +406,15 @@ struct FormSyService {
         let stream = String(ref.dropFirst("refs/formsy/streams/".count))
         guard let instance = serverID, let origin = result.serverOrigin, ConnectorSettings.origin(origin) != nil,
               Self.identifier(project), let nativeSession = result.formsySessionID,
-              Self.identifier(nativeSession), Self.identifier(stream) else { return }
-        result.gitReceipt = .init(origin: origin, serverID: instance, projectID: project, connectionID: connection,
-                                  sessionID: nativeSession, streamID: stream, oid: oid, sequence: sequence)
+              Self.identifier(nativeSession), Self.identifier(stream) else { return true }
+        let proof = FormSyGitReceipt(origin: origin, serverID: instance, projectID: project, connectionID: connection,
+                                    sessionID: nativeSession, streamID: stream, oid: oid, sequence: sequence)
+        result.gitReceipt = proof
+        if let worktreeID, Self.worktreeIdentity(worktreeID),
+           result.authState == "verified", result.projectScope == .init(serverID: instance, projectID: project) {
+            FormSyReceiptStore.write(proof, worktree: worktree, source: sessionID)
+        }
+        return true
     }
 
     func checkServer(_ expected: FormSyGitReceipt) async -> String {
@@ -319,12 +440,13 @@ struct FormSyService {
         _ = try await call(["login", "--json"] + targetFlags, timeout: 650)
     }
 
-    func setup(worktree: URL, upgrade: Bool = false) async throws {
+    func setup(worktree: URL? = nil, upgrade: Bool = false) async throws {
         let status = try await Self.python()
         try FileManager.default.createDirectory(at: Self.codexHome, withIntermediateDirectories: true)
-        let args = ["setup", "codex", "--codex-home", Self.codexHome.path, "--worktree", worktree.path,
-                    "--python", status.path, "--json"] + (upgrade ? ["--upgrade"] : [])
-        _ = try await call(args, cwd: worktree, timeout: 800)
+        var args = ["setup", "codex", "--codex-home", Self.codexHome.path, "--python", status.path, "--json"]
+        if let worktree { args += ["--worktree", worktree.path] }
+        if upgrade { args.append("--upgrade") }
+        _ = try await call(args, cwd: worktree ?? Self.home, timeout: 800)
     }
 
     func projects(worktree: URL) async throws -> [FormSyProject] {
@@ -421,6 +543,9 @@ struct FormSyService {
             throw FormSyFailure.message("当前连接未返回可核验的 GitHub Trace 目标。请在 FormSy Web 检查连接权限。")
         }
         let access = try await Self.gitHubRepositoryAccess(repository)
+        guard access.visibility == "private", access.canPush else {
+            throw FormSyFailure.message("请选择当前 Git 账号有写入权限的私有 Trace 仓库。")
+        }
         return FormSyUploadTarget(repositoryURL: "https://github.com/\(repository)", visibility: access.visibility, connectionID: connection)
     }
 
@@ -437,12 +562,9 @@ struct FormSyService {
         return gitHubRepository(remote)
     }
 
-    func uploadHistory(worktree: URL, sessionID: String, activityIDs: [String], allowNewConsent: Bool = false,
+    func uploadHistory(worktree: URL, sessionID: String, selection: FormSyUploadSelection, allowNewConsent: Bool = false,
                        expectedTarget: FormSyUploadTarget? = nil) async throws -> FormSyUploadReceipt {
-        let ids = Array(Set(activityIDs)).sorted()
-        guard !ids.isEmpty, ids.count <= 100, ids.allSatisfy({ $0.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil }) else {
-            throw FormSyFailure.message("请选择 1 到 100 条有效活动。")
-        }
+        _ = try selection.validatedIDs()
         let state = try Self.statePath(sessionID)
         let scope = await diagnose(worktree: worktree, sessionID: sessionID)
         guard scope.sessionBound else { throw FormSyFailure.message("请先绑定这条会话。") }
@@ -454,7 +576,7 @@ struct FormSyService {
             throw FormSyFailure.message("此会话缺少已授权的 FormSy 上传连接。已有活动仍保存在本机。")
         }
         let target = try await uploadTarget(worktree: worktree, sessionID: sessionID)
-        guard target.visibility == "private" || target.visibility == "internal", expectedTarget == nil || expectedTarget == target else {
+        guard target.visibility == "private", expectedTarget == nil || expectedTarget == target else {
             throw FormSyFailure.message("Trace 仓库公开或已改变。请选择经过核验的私有 Trace 仓库。")
         }
         let prepared = try Self.document((try await call(["history-prepare", "--config", Self.captureConfig.path,
@@ -469,29 +591,118 @@ struct FormSyService {
                 == Self.gitHubRepository(target.repositoryURL)?.lowercased() else {
             throw FormSyFailure.message("CLI 返回的上传范围与已选会话不匹配。")
         }
-        let approvalHash = SHA256.hash(data: Data((revision + ids.joined()).utf8)).map { String(format: "%02x", $0) }.joined()
-        _ = try await call(["history-approve", "--state", state, "--source-session", sessionID, "--repo", worktree.path,
-                            "--consent-revision", revision, "--id", "connector-\(approvalHash)", "--activity-ids", ids.joined(separator: ","),
-                            "--approve-history", "--allow-upload"], cwd: worktree)
+        let historyOnly = prepared["history_only"] as? Bool == true
+        if selection.includesAll, args.contains("--allow-tool-upload") || args.contains("--allow-material-upload") {
+            throw FormSyFailure.message("当前连接配置了工具或材料正文上传。请逐条选择本次活动。")
+        }
+        if selection.includesAll, historyOnly {
+            var after = 0
+            var approved = false
+            while true {
+                try Task.checkCancellation()
+                let page = try await historyCandidates(worktree: worktree, sessionID: sessionID, after: after)
+                guard page.activities.allSatisfy({ ["user_message", "assistant_message", "delegated_message"].contains($0.kind) }) else {
+                    throw FormSyFailure.message("历史专用连接仅支持已核验的对话活动。")
+                }
+                let ids = page.activities.map(\.id)
+                if !ids.isEmpty {
+                    try await approveHistory(worktree: worktree, sessionID: sessionID, state: state,
+                                             revision: revision, selection: .selected(ids))
+                    approved = true
+                }
+                guard let next = page.nextAfter else { break }
+                guard next > after else { throw FormSyFailure.message("FormSy 返回的历史活动分页没有推进。") }
+                after = next
+            }
+            if !approved, prepared["replayed"] as? Bool != true {
+                return FormSyUploadReceipt(status: "nothing_to_upload", gitOID: nil)
+            }
+        } else {
+            try await approveHistory(worktree: worktree, sessionID: sessionID, state: state,
+                                     revision: revision, selection: selection)
+        }
         var uploadArgs = args
-        if prepared["history_only"] as? Bool == true {
+        if historyOnly {
             guard uploadArgs.last == "--history-preview" else { throw FormSyFailure.message("CLI 未提供历史预览协议。") }
-            let preview = try Self.document((try await call(uploadArgs, cwd: worktree, timeout: 180)).stdout)
+            let preview: JSON
+            do {
+                preview = try Self.document((try await call(uploadArgs, cwd: worktree, timeout: 180)).stdout)
+            } catch FormSyFailure.message(let code) where selection.includesAll && code == "history_selection_empty" {
+                return FormSyUploadReceipt(status: "nothing_to_upload", gitOID: nil)
+            }
             guard let oid = (preview["reference"] as? JSON)?["oid"] as? String, Self.gitObjectID(oid) else {
                 throw FormSyFailure.message("CLI 未确认已选历史的冻结提交。")
             }
             uploadArgs.removeLast()
             uploadArgs += ["--approved-history-oid", oid]
         }
-        let receipt = try Self.document((try await call(uploadArgs, cwd: worktree, timeout: 180)).stdout)
+        let receipt = try await syncSession(uploadArgs, worktree: worktree,
+                                            followReading: selection.includesAll && !historyOnly)
         return Self.uploadReceipt(receipt)
+    }
+
+    func syncSession(_ args: [String], worktree: URL, followReading: Bool) async throws -> JSON {
+        let deadline = ProcessInfo.processInfo.systemUptime + 900
+        var receipt = try Self.document((try await call(args, cwd: worktree, timeout: 540)).stdout)
+        guard followReading, let snapshot = receipt["reading_records_snapshot"] as? Int,
+              let scope = receipt["scope_revision"] as? String, let consent = receipt["consent_revision"] as? String else {
+            return receipt
+        }
+        // A live session can keep growing. Stop at this operation's first observed snapshot.
+        for _ in 0..<2 {
+            let budget = deadline - ProcessInfo.processInfo.systemUptime
+            guard budget > 0, let previous = Self.pendingReadingCursor(receipt, through: snapshot) else { break }
+            let next: JSON
+            do {
+                next = try Self.document((try await call(args, cwd: worktree, timeout: min(budget, 540))).stdout)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                break
+            }
+            guard next["scope_revision"] as? String == scope, next["consent_revision"] as? String == consent else { break }
+            receipt = next
+            guard let cursor = Self.pendingReadingCursor(receipt, through: snapshot), cursor > previous else { break }
+        }
+        return receipt
+    }
+
+    static func pendingReadingCursor(_ receipt: JSON, through snapshot: Int) -> Int? {
+        guard receipt["approved_selection_complete"] as? Bool == false,
+              let unscanned = receipt["reading_records_unscanned"] as? Int, unscanned > 0,
+              let cursor = receipt["reading_sealed_through"] as? Int, cursor >= 0, cursor < snapshot else { return nil }
+        return cursor
+    }
+
+    func approveHistory(worktree: URL, sessionID: String, state: String, revision: String,
+                        selection: FormSyUploadSelection, keyPrefix: String = "connector") async throws {
+        let ids = try selection.validatedIDs()
+        let args = ["history-approve", "--state", state, "--source-session", sessionID, "--repo", worktree.path]
+            + (try selection.historyArguments(revision: revision, keyPrefix: keyPrefix))
+        do {
+            let reply = try Self.document((try await call(args, cwd: worktree)).stdout)
+            guard reply["status"] as? String == "approved", let approved = reply["activity_ids"] as? [String], !approved.isEmpty,
+                  selection.includesAll || approved.sorted() == ids else {
+                throw FormSyFailure.message("FormSy 未确认所选历史活动。")
+            }
+        } catch FormSyFailure.message(let code) where selection.includesAll && code == "history_selection_empty" {
+            // Existing consent can still have pending new activities, turns or Git relations.
+        }
     }
 
     static func uploadReceipt(_ document: JSON) -> FormSyUploadReceipt {
         let modern = document["stream_oid"] as? String
         let legacy = (document["reference"] as? JSON)?["oid"] as? String
         let committed = [modern, legacy].compactMap { $0 }.first(where: gitObjectID)
-        return FormSyUploadReceipt(status: document["status"] as? String ?? "checked", gitOID: committed)
+        let status = document["status"] as? String ?? "checked"
+        if document["approved_selection_complete"] as? Bool == false {
+            return FormSyUploadReceipt(status: "history_pending", gitOID: committed)
+        }
+        if let server = document["server_ingested"] as? String,
+           server != "ingested", committed != nil, status != "nothing_to_upload" {
+            return FormSyUploadReceipt(status: "git_confirmed_server_pending", gitOID: committed)
+        }
+        return FormSyUploadReceipt(status: status, gitOID: committed)
     }
 
     private func probeAuth(_ cli: URL) async -> (status: String, document: JSON) {
@@ -507,8 +718,8 @@ struct FormSyService {
         return ("unavailable", [:])
     }
 
-    private func observation(_ cli: URL, _ args: [String], cwd: URL? = nil) async -> JSON {
-        guard let output = try? await CommandRunner.run(cli, args, cwd: cwd, environment: Self.environment, timeout: 19),
+    private func observation(_ cli: URL, _ args: [String], cwd: URL? = nil, timeout: TimeInterval = 19) async -> JSON {
+        guard let output = try? await CommandRunner.run(cli, args, cwd: cwd, environment: Self.environment, timeout: timeout),
               output.status == 0, let row = try? Self.document(output.stdout) else { return [:] }
         return row
     }
@@ -534,12 +745,15 @@ struct FormSyService {
         }
         guard let sessionID, let state = try? Self.statePath(sessionID),
               let row = (worker["sessions"] as? [String: JSON])?[sessionID], row["source_session_id"] as? String == sessionID,
-              row["binding_status"] as? String == "bound" else { return result }
+              row["binding_status"] as? String == "bound", let nativeSession = row["session_id"] as? String,
+              Self.identifier(nativeSession) else { return result }
         let scope = await observation(cli, ["history-candidates", "--state", state, "--source-session", sessionID,
-                                            "--repo", worktree.path, "--limit", "1"], cwd: worktree)
-        guard scope["source_session_id"] as? String == sessionID, scope["worktree_id"] is String,
-              scope["binding_event_id"] is String else { return result }
-        result["session_diagnostics"] = [sessionID: ["binding_status": "bound", "session_id": row["session_id"] ?? NSNull(),
+                                            "--repo", worktree.path, "--limit", "1"], cwd: worktree, timeout: 2)
+        guard scope["source_session_id"] as? String == sessionID, let worktreeID = scope["worktree_id"] as? String,
+              Self.worktreeIdentity(worktreeID), scope["binding_event_id"] is String,
+              scope["session_id"] as? String == nativeSession else { return result }
+        result["session_diagnostics"] = [sessionID: ["binding_status": "bound", "session_id": nativeSession,
+                                                      "source_session_id": sessionID, "repository": worktree.path, "worktree_id": worktreeID,
                                                       "collection": ["activities": row["activities"] ?? NSNull()]]]
         return result
     }
@@ -596,16 +810,52 @@ struct FormSyService {
     }
 
     static func identifier(_ value: String) -> Bool {
-        value.range(of: #"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"#, options: .regularExpression) != nil
+        value.range(of: #"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\z"#, options: .regularExpression) != nil
     }
 
     static func gitObjectID(_ value: String) -> Bool {
-        value.range(of: #"^[a-f0-9]{40}$"#, options: .regularExpression) != nil
+        value.range(of: #"^[a-f0-9]{40}\z"#, options: .regularExpression) != nil
     }
 
     private static func argument(_ name: String, in arguments: [String]) -> String? {
         guard let index = arguments.firstIndex(of: name), index + 1 < arguments.count else { return nil }
         return arguments[index + 1]
+    }
+
+    private static func scopedSession(in status: JSON, source: String, worktree: URL) -> JSON? {
+        guard let row = (status["session_diagnostics"] as? [String: JSON])?[source] else { return nil }
+        if let recordedSource = row["source_session_id"] as? String, recordedSource != source { return nil }
+        if let repository = row["repository"] as? String {
+            guard repository.hasPrefix("/"), URL(fileURLWithPath: repository).resolvingSymlinksInPath().standardizedFileURL.path
+                == worktree.resolvingSymlinksInPath().standardizedFileURL.path else { return nil }
+        }
+        return row
+    }
+
+    private static func transientLocalState(_ reason: String?) -> Bool {
+        switch reason {
+        case "state_busy_or_missing", "state_missing", "state_unavailable": true
+        default: false
+        }
+    }
+
+    private static func worktreeIdentity(_ value: String) -> Bool {
+        value.range(of: #"^[a-f0-9]{64}\z"#, options: .regularExpression) != nil
+    }
+
+    // Scoped CLI status filters its worker snapshot by exact registered worktree before trying the state lock.
+    private static func boundScopedSnapshot(in status: JSON, source: String, row: JSON) -> JSON? {
+        guard row["source_session_id"] as? String == source, row["repository"] is String,
+              let worktreeID = row["worktree_id"] as? String, worktreeIdentity(worktreeID),
+              let sessions = (status["status"] as? JSON)?["sessions"] as? [String: JSON], let saved = sessions[source],
+              saved["source_session_id"] as? String == source, saved["binding_status"] as? String == "bound",
+              let nativeSession = saved["session_id"] as? String, identifier(nativeSession) else { return nil }
+        if let currentSession = row["session_id"] as? String, currentSession != nativeSession { return nil }
+        var proven = row
+        proven["binding_status"] = "bound"
+        proven["session_id"] = nativeSession
+        proven["collection"] = saved
+        return proven
     }
 
     // The scoped status deliberately excludes all unbound registrations. Use

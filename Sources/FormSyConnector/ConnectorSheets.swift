@@ -8,7 +8,6 @@ struct SettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
     @ConnectorState private var server = ""
     @ConnectorState private var web = ""
-    @ConnectorState private var traceConnection = ""
     @ConnectorState private var updateStatus = DailyUpdates.status
     @ConnectorState private var error: String?
 
@@ -18,14 +17,12 @@ struct SettingsSheet: View {
             Form {
                 TextField("FormSy Server", text: $server, prompt: Text("沿用 CLI 默认 Server"))
                 TextField("FormSy Web", text: $web, prompt: Text("与 Server 同域"))
-                TextField("私有 Trace 连接 ID", text: $traceConnection, prompt: Text("可从正式项目的连接页面复制"))
-                LabeledContent("已选工作树", value: model.worktree?.name ?? "未选择")
                 LabeledContent("每日自动更新", value: updateStatus)
                 if let previous = ConnectorSettings.defaults.object(forKey: "lastDailyUpdate") as? Date {
                     LabeledContent("上次自动检查", value: previous.formatted(date: .abbreviated, time: .shortened))
                 }
             }
-            Text("后台更新按本机时间 08:00 检查 FormSy CLI 和 SOP 上游版本，有更新时安装到本机并更新所选工作树的 Codex 集成。")
+            Text("每天 08:00 检查 FormSy CLI 和 SOP 上游版本，有更新时安装到本机。")
                 .font(.callout).foregroundStyle(.secondary)
             if let latest = model.updateResult { Text(latest).font(.caption).foregroundStyle(.secondary).textSelection(.enabled) }
             if let error { Text(error).font(.callout).foregroundStyle(.red) }
@@ -37,7 +34,6 @@ struct SettingsSheet: View {
                     Button("停用每日更新") { toggleUpdates(false) }
                 } else {
                     Button("启用每日更新") { toggleUpdates(true) }
-                        .disabled(model.worktree == nil)
                 }
                 Spacer()
                 if FormSyService.cli != nil && model.account == nil {
@@ -53,7 +49,6 @@ struct SettingsSheet: View {
         .onAppear {
             server = model.settings.server
             web = model.settings.web
-            traceConnection = model.settings.traceConnectionID
             updateStatus = DailyUpdates.status
         }
     }
@@ -61,30 +56,78 @@ struct SettingsSheet: View {
     private func saveOrigins() -> Bool {
         let server = server.trimmingCharacters(in: .whitespacesAndNewlines)
         let web = web.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trace = traceConnection.trimmingCharacters(in: .whitespacesAndNewlines)
         guard [server, web].allSatisfy({ $0.isEmpty || ConnectorSettings.origin($0) != nil }) else {
             error = "请填写 HTTPS 站点地址，或填写 http://127.0.0.1:端口 进行本地测试。"
-            return false
-        }
-        guard trace.isEmpty || FormSyService.identifier(trace) else {
-            error = "请输入 FormSy 项目连接页面显示的连接 ID。"
             return false
         }
         if model.settings.server != server { model.account = nil }
         model.settings.server = server
         model.settings.web = web
-        model.settings.traceConnectionID = trace
         model.settings.save()
         error = nil
         return true
     }
 
     private func toggleUpdates(_ enabled: Bool) {
-        guard saveOrigins() else { return }
+        error = nil
         do { try DailyUpdates.setEnabled(enabled) }
         catch { self.error = error.localizedDescription }
         updateStatus = DailyUpdates.status
         model.updateStatus = updateStatus
+    }
+}
+
+@MainActor
+struct ProjectTraceSheet: View {
+    let model: ConnectorModel
+    let project: FormSyProjectScope
+    let worktree: CodexWorktree
+
+    @Environment(\.dismiss) private var dismiss
+    @ConnectorState private var connection = ""
+    @ConnectorState private var saving = false
+    @ConnectorState private var issue: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("项目私有 Trace").font(.title2.weight(.semibold))
+            Text(model.snapshot?.projectName ?? project.projectID).font(.callout).foregroundStyle(.secondary)
+            TextField("私有 Trace 连接 ID", text: $connection, prompt: Text("从此项目的连接页面复制"))
+            if let snapshot = model.snapshot,
+               let origin = ConnectorSettings.origin(model.settings.web.isEmpty ? snapshot.serverOrigin ?? "" : model.settings.web) {
+                Link("在 FormSy 查看项目连接", destination: origin.appendingPathComponent("projects")
+                    .appendingPathComponent(project.projectID).appendingPathComponent("connections"))
+            }
+            Text("该选择由项目下的工作树共享。每次上传都会核对所选会话和工作树。")
+                .font(.caption).foregroundStyle(.secondary)
+            if let issue { Text(issue).font(.callout).foregroundStyle(.red).textSelection(.enabled) }
+            HStack {
+                Spacer()
+                Button("取消", role: .cancel) { dismiss() }
+                Button(connection.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "清除选择" : "核验并保存") {
+                    Task { await save() }
+                }
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(22)
+        .frame(width: 470)
+        .disabled(saving)
+        .onAppear { connection = model.traceConnectionID }
+    }
+
+    private func save() async {
+        saving = true
+        issue = nil
+        defer { saving = false }
+        do {
+            let value = connection.trimmingCharacters(in: .whitespacesAndNewlines)
+            try await model.setProjectTrace(value, for: project, worktree: worktree)
+            dismiss()
+            await model.refresh(reloadSessions: false)
+        } catch {
+            issue = error.localizedDescription
+        }
     }
 }
 
@@ -117,12 +160,12 @@ struct SetupSheet: View {
             HStack {
                 Button("检查版本") { Task { await model.checkUpdates(force: true) } }
                 if FormSyService.cli != nil, model.worktree != nil, model.snapshot?.sopReady == false {
-                    Button("把 SOP 安装到 Codex") { Task { await model.setup() } }
+                    Button("装配所选工作树") { Task { await model.setup() } }
                 }
                 Spacer()
                 Button("关闭", role: .cancel) { dismiss() }
-                if FormSyService.cli == nil || model.componentUpdateAvailable {
-                    Button(FormSyService.cli == nil ? "安装 CLI 与 SOP" : "更新 CLI 与 SOP") {
+                if FormSyService.cli == nil || model.componentInstallationNeeded || model.componentUpdateAvailable {
+                    Button(model.componentUpdateAvailable ? "更新 CLI 与 SOP" : "安装 CLI 与 SOP") {
                         Task { await model.applyUpdates(true) }
                     }
                     .buttonStyle(.borderedProminent)
@@ -263,14 +306,18 @@ struct RenameSheet: View {
 struct UploadSheet: View {
     let model: ConnectorModel
     @Environment(\.dismiss) private var dismiss
+    @ConnectorState private var chooseActivities = false
+    @ConnectorState private var activitiesLoaded = false
     @ConnectorState private var activities: [FormSyActivity] = []
     @ConnectorState private var selected = Set<String>()
     @ConnectorState private var target: FormSyUploadTarget?
     @ConnectorState private var splitTarget: FormSySplitTarget?
     @ConnectorState private var nextAfter: Int?
     @ConnectorState private var allowFuture = false
-    @ConnectorState private var loading = true
+    @ConnectorState private var loadingMessage: String? = "正在核验会话与私有 Trace"
     @ConnectorState private var issue: String?
+
+    private var loading: Bool { loadingMessage != nil }
 
     private var firstApproval: Bool {
         if splitTarget != nil {
@@ -281,18 +328,25 @@ struct UploadSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("上传已有采集").font(.title2.weight(.semibold))
+            Text("上传会话").font(.title2.weight(.semibold))
             Text(model.session?.title ?? "未选择会话").font(.callout).foregroundStyle(.secondary)
             if let target {
                 LabeledContent("Trace 目标", value: target.repositoryURL)
                 LabeledContent("可见性", value: target.visibility)
             }
-            if loading { HStack { ProgressView().controlSize(.small); Text("正在读取活动与连接") } }
+            if let loadingMessage { HStack { ProgressView().controlSize(.small); Text(loadingMessage) } }
             if let issue { Text(issue).font(.callout).foregroundStyle(.secondary).textSelection(.enabled) }
             if target == nil, let link = connectionsURL {
                 Link("在 FormSy Web 查看项目连接", destination: link)
             }
-            if !activities.isEmpty {
+            if target != nil {
+                Toggle("逐条选择历史活动", isOn: $chooseActivities).disabled(loading)
+                if !chooseActivities {
+                    Text("默认上传本会话所有符合授权范围的活动、轮次和关联提交。")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+            }
+            if chooseActivities && !activities.isEmpty {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 7) {
                         ForEach(activities) { activity in
@@ -310,10 +364,10 @@ struct UploadSheet: View {
                     }.padding(5)
                 }
                 .frame(height: min(220, CGFloat(activities.count * 27 + 8)))
-            } else if !loading && issue == nil {
+            } else if chooseActivities && activitiesLoaded && !loading && issue == nil {
                 Text("这条会话当前没有可补传的历史活动。").foregroundStyle(.secondary)
             }
-            if nextAfter != nil { Button("加载更多活动") { Task { await load(more: true) } }.disabled(loading) }
+            if chooseActivities && nextAfter != nil { Button("加载更多活动") { Task { await loadActivities() } }.disabled(loading) }
             if firstApproval, target != nil {
                 Toggle("同时授权此会话后续新活动上传到同一目标", isOn: $allowFuture)
                     .help("当前 CLI 的首次上传授权同时适用于该会话的后续增量。")
@@ -322,17 +376,21 @@ struct UploadSheet: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             HStack {
-                Text("已选 \(selected.count) 条").font(.caption).foregroundStyle(.secondary)
+                if chooseActivities { Text("已选 \(selected.count) 条").font(.caption).foregroundStyle(.secondary) }
                 Spacer()
                 Button("取消", role: .cancel) { dismiss() }
-                Button("授权并上传所选") { Task { await upload() } }
+                Button(chooseActivities ? "授权并上传所选" : "授权并上传会话") { Task { await upload() } }
                     .buttonStyle(.borderedProminent)
-                    .disabled(loading || target == nil || selected.isEmpty || (firstApproval && !allowFuture))
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(loading || target == nil || (chooseActivities && selected.isEmpty) || (firstApproval && !allowFuture))
             }
         }
         .padding(22)
         .frame(width: 550)
-        .task { await load() }
+        .task { await loadTarget() }
+        .onChange(of: chooseActivities) { _, manual in
+            if manual && !activitiesLoaded { Task { await loadActivities() } }
+        }
     }
 
     private var connectionsURL: URL? {
@@ -341,48 +399,65 @@ struct UploadSheet: View {
         return origin.appendingPathComponent("projects").appendingPathComponent(id).appendingPathComponent("connections")
     }
 
-    private func load(more: Bool = false) async {
+    private func loadTarget() async {
         guard let tree = model.worktree, let chat = model.session else { return }
-        loading = true
+        loadingMessage = "正在核验会话与私有 Trace"
         issue = nil
-        defer { loading = false }
+        defer { loadingMessage = nil }
         let service = model.settings.service
+        let selectedConnection = model.traceConnectionID
         do {
-            let page = try await service.historyCandidates(worktree: tree.url, sessionID: chat.id, after: more ? nextAfter ?? 0 : 0)
+            if selectedConnection.isEmpty {
+                target = try await service.uploadTarget(worktree: tree.url, sessionID: chat.id)
+            } else {
+                let split = try await service.splitUploadTarget(worktree: tree.url, sessionID: chat.id, connectionID: selectedConnection)
+                splitTarget = split
+                target = split.target
+            }
+        } catch { issue = error.localizedDescription }
+    }
+
+    private func loadActivities() async {
+        guard let tree = model.worktree, let chat = model.session else { return }
+        loadingMessage = "正在读取可选的历史活动"
+        issue = nil
+        defer { loadingMessage = nil }
+        do {
+            let page = try await model.settings.service.historyCandidates(worktree: tree.url, sessionID: chat.id, after: nextAfter ?? 0)
             let known = Set(activities.map(\.id))
-            let selectedConnection = model.settings.traceConnectionID
             activities += page.activities.filter {
-                !known.contains($0.id) && (selectedConnection.isEmpty || ["user_message", "assistant_message", "delegated_message"].contains($0.kind))
+                !known.contains($0.id) && (splitTarget == nil || ["user_message", "assistant_message", "delegated_message"].contains($0.kind))
             }
             nextAfter = page.nextAfter
-            if !more {
-                if selectedConnection.isEmpty {
-                    target = try await service.uploadTarget(worktree: tree.url, sessionID: chat.id)
-                } else {
-                    let split = try await service.splitUploadTarget(worktree: tree.url, sessionID: chat.id, connectionID: selectedConnection)
-                    splitTarget = split
-                    target = split.target
-                }
-            }
+            activitiesLoaded = true
         } catch { issue = error.localizedDescription }
     }
 
     private func upload() async {
         guard let tree = model.worktree, let chat = model.session, let target else { return }
-        loading = true
+        loadingMessage = "正在处理会话上传"
         issue = nil
-        defer { loading = false }
+        defer { loadingMessage = nil }
         do {
             let service = model.settings.service
             let result: FormSyUploadReceipt
+            let selection: FormSyUploadSelection = chooseActivities ? .selected(Array(selected)) : .all
             if let splitTarget {
                 result = try await service.splitUpload(target: splitTarget, worktree: tree.url, sessionID: chat.id,
-                                                       activityIDs: Array(selected), allowNewConsent: allowFuture)
+                                                       selection: selection, allowNewConsent: allowFuture)
             } else {
-                result = try await service.uploadHistory(worktree: tree.url, sessionID: chat.id, activityIDs: Array(selected),
+                result = try await service.uploadHistory(worktree: tree.url, sessionID: chat.id, selection: selection,
                                                          allowNewConsent: allowFuture, expectedTarget: target)
             }
-            model.notice = result.gitOID.map { "Git 回执 · \($0)" } ?? "上传处理状态 · \(result.status)"
+            switch result.status {
+            case "nothing_to_upload": model.notice = "此会话暂无新的可上传内容。"
+            case "history_pending":
+                model.notice = result.gitOID.map { "Git 回执 · \($0) · 仍有已授权内容待上传" } ?? "仍有已授权内容待上传。"
+            case "git_confirmed_server_pending":
+                model.notice = result.gitOID.map { "Git 回执 · \($0) · 等待 Server 入库" } ?? "正在等待 Server 入库。"
+            default:
+                model.notice = result.gitOID.map { "Git 回执 · \($0)" } ?? "上传处理状态 · \(result.status)"
+            }
             model.stage = .git
             dismiss()
             await model.refresh(reloadSessions: false)

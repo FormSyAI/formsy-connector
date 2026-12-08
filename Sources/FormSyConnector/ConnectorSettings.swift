@@ -1,6 +1,13 @@
 import Foundation
 import ServiceManagement
 
+struct FormSyProjectScope: Equatable {
+    let serverID: String
+    let projectID: String
+
+    var tracePreferenceKey: String { "\(serverID):\(projectID)" }
+}
+
 struct ConnectorSettings: Equatable {
     static let defaults = UserDefaults(suiteName: "com.formsy.connector") ?? .standard
 
@@ -8,7 +15,8 @@ struct ConnectorSettings: Equatable {
     var worktreePath = ""
     var server = ""
     var web = ""
-    var traceConnectionID = ""
+    var traceConnections: [String: String] = [:]
+    var legacyTraceConnectionID = ""
 
     init() {
         let defaults = Self.defaults
@@ -16,7 +24,8 @@ struct ConnectorSettings: Equatable {
         worktreePath = defaults.string(forKey: "worktreePath") ?? ""
         server = defaults.string(forKey: "server") ?? ""
         web = defaults.string(forKey: "web") ?? ""
-        traceConnectionID = defaults.string(forKey: "traceConnectionID") ?? ""
+        traceConnections = defaults.dictionary(forKey: "projectTraceConnectionIDs") as? [String: String] ?? [:]
+        legacyTraceConnectionID = defaults.string(forKey: "traceConnectionID") ?? ""
     }
 
     var allowLoopbackHTTP: Bool { Self.origin(server)?.scheme == "http" }
@@ -29,7 +38,7 @@ struct ConnectorSettings: Equatable {
         defaults.set(worktreePath, forKey: "worktreePath")
         defaults.set(server, forKey: "server")
         defaults.set(web, forKey: "web")
-        defaults.set(traceConnectionID, forKey: "traceConnectionID")
+        defaults.set(traceConnections, forKey: "projectTraceConnectionIDs")
     }
 
     static func origin(_ string: String) -> URL? {
@@ -55,7 +64,7 @@ struct ConnectorSettings: Equatable {
         }
         if let url = value("--server").flatMap(Self.origin) { server = url.absoluteString }
         if let url = value("--web").flatMap(Self.origin) { web = url.absoluteString }
-        if let connection = value("--trace-connection"), FormSyService.identifier(connection) { traceConnectionID = connection }
+        if let connection = value("--trace-connection"), FormSyService.identifier(connection) { legacyTraceConnectionID = connection }
     }
 }
 
@@ -83,16 +92,15 @@ enum DailyUpdates {
         ConnectorSettings.defaults.set(enabled, forKey: "autoUpdatesRequested")
     }
 
-    static func run(settings: ConnectorSettings, apply: Bool) async throws -> FormSyUpdateResult {
-        let worktree = settings.worktreePath.isEmpty ? nil : URL(fileURLWithPath: settings.worktreePath, isDirectory: true)
-        return try await settings.service.installOrUpdate(worktree: worktree, apply: apply)
+    static func run(apply: Bool) async throws -> FormSyUpdateResult {
+        try await FormSyService().installOrUpdate(apply: apply)
     }
 
     static func scheduled() async {
         guard ConnectorSettings.defaults.bool(forKey: "autoUpdatesRequested") else { return }
         let result: String
         do {
-            result = try await run(settings: ConnectorSettings(), apply: true).summary
+            result = try await run(apply: true).summary
         } catch {
             result = error.localizedDescription
         }

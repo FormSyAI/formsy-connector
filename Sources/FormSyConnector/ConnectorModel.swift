@@ -48,6 +48,113 @@ struct LinkStatus {
     let tone: LinkTone
 }
 
+enum CaptureAction {
+    case setup, resume, reconnect, newChat, continueChat, none
+}
+
+private struct LinkFileStamp: Equatable {
+    let url: URL
+    let modified: Date?
+    let size: Int?
+
+    init(_ url: URL) {
+        self.url = url
+        let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+        modified = values?.contentModificationDate
+        size = values?.fileSize
+    }
+}
+
+private struct LinkWorkspaceStamp: Equatable {
+    let server: String
+    let files: [LinkFileStamp]
+
+    init(worktree: URL, server: String) {
+        self.server = server
+        let config = Self.configurationDirectory
+        let marker = worktree.appendingPathComponent(".git")
+        let git = Self.gitDirectory(marker) ?? marker
+        let commonMarker = git.appendingPathComponent("commondir")
+        let common = Self.pathFile(commonMarker).map { Self.resolve($0, in: git) } ?? git
+        var paths = [marker, commonMarker, common.appendingPathComponent("config"), git.appendingPathComponent("config.worktree"),
+                     config.appendingPathComponent("formsy-server.json"), Self.captureConfiguration]
+        let logins = config.appendingPathComponent("formsy-login", isDirectory: true)
+        paths.append(logins)
+        if let profiles = try? FileManager.default.contentsOfDirectory(at: logins, includingPropertiesForKeys: nil) {
+            paths += profiles.filter { $0.pathExtension == "json" }.sorted { $0.path < $1.path }
+        }
+        if let cli = FormSyService.cli { paths.append(cli.resolvingSymlinksInPath()) }
+        files = paths.map(LinkFileStamp.init)
+    }
+
+    private static var configurationDirectory: URL {
+        let path = FormSyService.environment["FORMSY_CONFIG_DIR"] ?? ProcessInfo.processInfo.environment["FORMSY_CONFIG_DIR"]
+            ?? FormSyService.home.appendingPathComponent(".config/formsy").path
+        return URL(fileURLWithPath: path, isDirectory: true)
+    }
+
+    private static var captureConfiguration: URL {
+        let path = FormSyService.environment["FORMSY_CAPTURE_CONFIG"] ?? ProcessInfo.processInfo.environment["FORMSY_CAPTURE_CONFIG"]
+        return path.map { URL(fileURLWithPath: $0) } ?? configurationDirectory.appendingPathComponent("capture.json")
+    }
+
+    static var captureIsEnabled: Bool {
+        guard let data = try? Data(contentsOf: captureConfiguration),
+              let config = try? FormSyService.document(data) else { return false }
+        return config["disabled"] as? Bool != true && config["mode"] as? String == "global_local"
+    }
+
+    static func captureWorkerPID() -> Int32? {
+        guard let config = try? FormSyService.document(Data(contentsOf: captureConfiguration)),
+              config["disabled"] as? Bool != true, let root = config["runtime_root"] as? String, root.hasPrefix("/"),
+              let file = try? FileHandle(forReadingFrom: URL(fileURLWithPath: root).appendingPathComponent("status.json")) else { return nil }
+        defer { try? file.close() }
+        guard let bytes = try? file.read(upToCount: 4 * 1024 * 1024),
+              let status = try? FormSyService.document(bytes), let pid = status["pid"] as? Int32,
+              pid > 1, status["worker_phase"] as? String != "interrupted", kill(pid, 0) == 0 else { return nil }
+        return pid
+    }
+
+    private static func gitDirectory(_ marker: URL) -> URL? {
+        guard let path = pathFile(marker), path.hasPrefix("gitdir: ") else { return nil }
+        return resolve(String(path.dropFirst("gitdir: ".count)), in: marker.deletingLastPathComponent())
+    }
+
+    private static func pathFile(_ url: URL) -> String? {
+        guard let size = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+              size.isRegularFile == true, let count = size.fileSize, count > 0, count <= 4096 else { return nil }
+        return try? String(contentsOf: url, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func resolve(_ path: String, in directory: URL) -> URL {
+        let base = URL(fileURLWithPath: directory.path, isDirectory: true)
+        return URL(fileURLWithPath: path, isDirectory: true, relativeTo: base)
+            .standardizedFileURL.resolvingSymlinksInPath()
+    }
+}
+
+private struct LinkSessionKey: Hashable {
+    let worktree: URL
+    let source: String?
+}
+
+private struct LinkWorkspaceEvidence {
+    let stamp: LinkWorkspaceStamp
+    let diagnostics: FormSyDiagnostics
+    let verifiedAt: Date
+}
+
+private struct LinkSessionEvidence {
+    let workspace: LinkWorkspaceStamp
+    let files: [LinkFileStamp]
+    let captureWorkerPID: Int32?
+    let traceConnection: String?
+    let web: String
+    let diagnostics: FormSyDiagnostics
+    let checkedAt: Date
+    let webCheckedAt: Date?
+}
+
 @MainActor @Observable
 final class ConnectorModel {
     var settings = ConnectorSettings()
@@ -68,15 +175,44 @@ final class ConnectorModel {
     var updateStatus = DailyUpdates.status
     var updateResult = ConnectorSettings.defaults.string(forKey: "lastDailyResult")
     var componentUpdateAvailable = false
+    var componentInstallationNeeded = false
     var applicationUpdate: AppUpdate?
     private var checkingUpdates = false
     private var lastUpdateCheck: Date?
 
     let codex = CodexService()
     private var selectionRevision = UUID()
+    private var legacyTraceScope: (worktree: String, server: String, override: Bool)?
+    @ObservationIgnored private var worktreeEvidence: [URL: LinkWorkspaceEvidence] = [:]
+    @ObservationIgnored private var sessionEvidence: [LinkSessionKey: LinkSessionEvidence] = [:]
+    private var refreshingLinks = false
 
     init(arguments: [String]) {
         settings.applyArguments(arguments)
+        if !settings.legacyTraceConnectionID.isEmpty, !settings.worktreePath.isEmpty {
+            let path = URL(fileURLWithPath: settings.worktreePath).resolvingSymlinksInPath().standardizedFileURL.path
+            legacyTraceScope = (path, settings.server, arguments.contains("--trace-connection"))
+        }
+        settings.save()
+    }
+
+    var traceConnectionID: String {
+        guard let project = snapshot?.projectScope else { return "" }
+        return settings.traceConnections[project.tracePreferenceKey] ?? ""
+    }
+
+    func setProjectTrace(_ connection: String, for project: FormSyProjectScope, worktree: CodexWorktree) async throws {
+        let currentSettings = settings
+        guard snapshot?.projectScope == project, self.worktree == worktree else {
+            throw FormSyFailure.message("当前 FormSy 项目已变化，请重新打开配置。")
+        }
+        if !connection.isEmpty {
+            _ = try await currentSettings.service.verifyProjectTrace(worktree: worktree.url, project: project, connectionID: connection)
+        }
+        guard settings == currentSettings, snapshot?.projectScope == project, self.worktree == worktree else {
+            throw FormSyFailure.message("当前 FormSy 项目已变化，请重新打开配置。")
+        }
+        settings.traceConnections[project.tracePreferenceKey] = connection.isEmpty ? nil : connection
         settings.save()
     }
 
@@ -120,35 +256,40 @@ final class ConnectorModel {
         sessions = []
         session = nil
         snapshot = nil
-        await refresh()
+        await refresh(force: false)
     }
 
     func selectSession(_ selected: CodexSession) async {
+        guard let worktree, session?.id != selected.id else { return }
         session = selected
-        snapshot = nil
-        await refresh(reloadSessions: false)
+        rememberSession(selected.id, in: worktree)
+        restoreLinkEvidence()
+        await refresh(reloadSessions: false, force: false)
     }
 
-    func refresh(reloadSessions: Bool = true) async {
+    func refresh(reloadSessions: Bool = true, force: Bool = true, recheckLocal: Bool = false) async {
         updateStatus = DailyUpdates.status
         updateResult = ConnectorSettings.defaults.string(forKey: "lastDailyResult") ?? updateResult
         guard let worktree else { return }
         let revision = UUID()
         selectionRevision = revision
-        checkingLinks = true
+        refreshingLinks = true
+        checkingLinks = snapshot == nil || force
         defer {
-            if selectionRevision == revision { checkingLinks = false }
+            if selectionRevision == revision { checkingLinks = false; refreshingLinks = false }
         }
-        let currentSettings = settings
+        var currentSettings = settings
         let initial = snapshot == nil
         if reloadSessions {
             do {
                 let available = try await codex.sessions(in: worktree.url)
                 guard selectionRevision == revision else { return }
                 let existingID = session?.id
+                let preferredID = existingID ?? ConnectorSettings.defaults.dictionary(forKey: "selectedSessionByWorktree")?[worktree.url.path] as? String
                 sessions = available
-                session = available.first { $0.id == existingID } ?? available.first
-                if session?.id != existingID { snapshot = nil }
+                session = available.first { $0.id == preferredID } ?? available.first
+                if let session { rememberSession(session.id, in: worktree) }
+                if session?.id != existingID { restoreLinkEvidence() }
                 sessionsProblem = nil
             } catch {
                 guard selectionRevision == revision else { return }
@@ -157,9 +298,63 @@ final class ConnectorModel {
         }
         let service = currentSettings.service
         let sessionID = session?.id
-        let connectionID = currentSettings.traceConnectionID.isEmpty ? nil : currentSettings.traceConnectionID
-        var diagnostics = await service.diagnose(worktree: worktree.url, sessionID: sessionID, connectionID: connectionID)
-        guard selectionRevision == revision, settings == currentSettings, !Task.isCancelled else { return }
+        let key = LinkSessionKey(worktree: worktree.url, source: sessionID)
+        let stamp = LinkWorkspaceStamp(worktree: worktree.url, server: currentSettings.server)
+        let observedFiles = localSessionFiles(sessionID)
+        let workerPID = LinkWorkspaceStamp.captureWorkerPID()
+        let previous = matchingEvidence(key, stamp: stamp, settings: currentSettings)
+        let base = worktreeEvidence[worktree.url].flatMap { evidence in
+            evidence.stamp == stamp && Date().timeIntervalSince(evidence.verifiedAt) < 300 ? evidence : nil
+        }
+        if !force, !recheckLocal, let base, let previous, previous.files == observedFiles, previous.captureWorkerPID == workerPID,
+           previous.web == currentSettings.web {
+            let data = previous.diagnostics
+            let age = Date().timeIntervalSince(previous.checkedAt)
+            let pollingServer = data.gitReceipt != nil && ["pending", "unavailable"].contains(data.serverIngested)
+            let pollingCapture = data.captureEnabled == true && sessionID != nil && (data.activities ?? 0) == 0
+            let webExpired = previous.webCheckedAt.map { Date().timeIntervalSince($0) >= 300 } ?? false
+            if age < 12 || (!pollingServer && !pollingCapture && !webExpired && Date().timeIntervalSince(base.verifiedAt) < 300) {
+                return
+            }
+        }
+        var diagnostics: FormSyDiagnostics?
+        var checkedWorkspace = false
+        if !force, let base, !recheckLocal || base.diagnostics.projectVerified {
+            if let observed = await service.refreshLocalDiagnostics(worktree: worktree.url, sessionID: sessionID,
+                        traceConnections: currentSettings.traceConnections, using: base.diagnostics) {
+                diagnostics = observed
+            } else if let previous, previous.files == observedFiles, previous.diagnostics.gitReceipt != nil,
+                      ["pending", "unavailable"].contains(previous.diagnostics.serverIngested) {
+                diagnostics = previous.diagnostics
+            } else if !recheckLocal { return }
+        }
+        if diagnostics == nil {
+            checkedWorkspace = true
+            checkingLinks = true
+            diagnostics = await service.diagnose(worktree: worktree.url, sessionID: sessionID,
+                                                 traceConnections: currentSettings.traceConnections)
+        }
+        guard var diagnostics, selectionRevision == revision, settings == currentSettings, !Task.isCancelled else { return }
+        if let legacy = legacyTraceScope, legacy.worktree == worktree.url.path, legacy.server == currentSettings.server,
+           let project = diagnostics.projectScope {
+            let candidate = currentSettings.legacyTraceConnectionID
+            if (legacy.override || currentSettings.traceConnections[project.tracePreferenceKey] == nil),
+               !candidate.isEmpty,
+               (try? await service.verifyProjectTrace(worktree: worktree.url, project: project, connectionID: candidate)) != nil {
+                guard selectionRevision == revision, settings == currentSettings, !Task.isCancelled else { return }
+                settings.traceConnections[project.tracePreferenceKey] = candidate
+                settings.legacyTraceConnectionID = ""
+                if ConnectorSettings.defaults.string(forKey: "traceConnectionID") == candidate {
+                    ConnectorSettings.defaults.removeObject(forKey: "traceConnectionID")
+                }
+                settings.save()
+                currentSettings = settings
+                diagnostics = await service.diagnose(worktree: worktree.url, sessionID: sessionID,
+                                                     traceConnections: currentSettings.traceConnections)
+            }
+            guard selectionRevision == revision, settings == currentSettings, !Task.isCancelled else { return }
+            legacyTraceScope = nil
+        }
         if let sessionID, diagnostics.projectVerified, diagnostics.captureEnabled == true,
            diagnostics.sessionBindingState == "awaiting_binding" {
             if let previous = snapshot, previous.sessionBindingState == "awaiting_binding", !reloadSessions,
@@ -168,40 +363,134 @@ final class ConnectorModel {
             } else {
                 do {
                     try await service.bindSession(worktree: worktree.url, sessionID: sessionID)
-                    diagnostics = await service.diagnose(worktree: worktree.url, sessionID: sessionID, connectionID: connectionID)
+                    if let rebound = await service.refreshLocalDiagnostics(worktree: worktree.url, sessionID: sessionID,
+                            traceConnections: currentSettings.traceConnections, using: diagnostics) { diagnostics = rebound }
                 } catch {
                     diagnostics.sessionBindingProblem = error.localizedDescription
                 }
                 guard selectionRevision == revision, settings == currentSettings, !Task.isCancelled else { return }
             }
         }
-        if let receipt = diagnostics.gitReceipt, let previous = snapshot, previous.gitReceipt == receipt,
-           previous.serverIngested == "ingested" {
-            diagnostics.serverIngested = previous.serverIngested
+        let verifiedStamp = LinkWorkspaceStamp(worktree: worktree.url, server: currentSettings.server)
+        if checkedWorkspace {
+            worktreeEvidence[worktree.url] = LinkWorkspaceEvidence(stamp: verifiedStamp, diagnostics: diagnostics, verifiedAt: .now)
+        }
+        if diagnostics.gitReceipt == nil, diagnostics.uploadEvidenceUnavailable, diagnostics.sessionBound,
+           diagnostics.authState == "verified", let project = diagnostics.projectScope, let sessionID,
+           let receipt = FormSyReceiptStore.read(worktree: worktree.url, source: sessionID),
+           receipt.sessionID == diagnostics.formsySessionID, receipt.serverID == project.serverID,
+           receipt.projectID == project.projectID, receipt.connectionID == currentSettings.traceConnections[project.tracePreferenceKey],
+           receipt.origin == diagnostics.serverOrigin {
+            diagnostics.gitReceipt = receipt
+            diagnostics.gitConfirmed = true
+            diagnostics.connectionID = receipt.connectionID
+            diagnostics.gitOID = receipt.oid
+        }
+        let sameReceipt = diagnostics.gitReceipt != nil && diagnostics.gitReceipt == previous?.diagnostics.gitReceipt
+        if !force, let receipt = diagnostics.gitReceipt, let sessionID {
+            if sameReceipt, previous?.diagnostics.serverIngested == "ingested" {
+                diagnostics.serverIngested = "ingested"
+            } else if !recheckLocal, previous == nil,
+                      FormSyReceiptStore.hasServerConfirmation(receipt, worktree: worktree.url, source: sessionID) {
+                diagnostics.serverIngested = "ingested"
+            }
+        }
+        var webCheckedAt: Date?
+        if !force, sameReceipt, diagnostics.serverIngested == "ingested", let previous,
+           previous.web == currentSettings.web, let checked = previous.webCheckedAt, Date().timeIntervalSince(checked) < 300 {
+            diagnostics.webState = previous.diagnostics.webState
+            webCheckedAt = checked
         }
         showDiagnostics(diagnostics, focusFirst: initial)
         if let receipt = diagnostics.gitReceipt, diagnostics.serverIngested != "ingested" {
+            checkingLinks = true
             diagnostics.serverIngested = await service.checkServer(receipt)
             guard selectionRevision == revision, settings == currentSettings, !Task.isCancelled else { return }
+            if let sessionID, diagnostics.serverIngested == "ingested" {
+                FormSyReceiptStore.confirmServer(receipt, worktree: worktree.url, source: sessionID)
+            } else if let sessionID, ["mismatch", "pending"].contains(diagnostics.serverIngested) {
+                FormSyReceiptStore.clearServerConfirmation(receipt, worktree: worktree.url, source: sessionID)
+            }
             showDiagnostics(diagnostics)
         }
         if let receipt = diagnostics.gitReceipt, diagnostics.serverIngested == "ingested",
+           webCheckedAt == nil,
            let origin = ConnectorSettings.origin(currentSettings.web.isEmpty ? receipt.origin : currentSettings.web) {
+            checkingLinks = true
             diagnostics.webState = await service.checkWeb(origin: origin, receipt: receipt)
             guard selectionRevision == revision, settings == currentSettings, !Task.isCancelled else { return }
+            webCheckedAt = .now
             showDiagnostics(diagnostics)
         }
         lastRead = .now
+        sessionEvidence[key] = LinkSessionEvidence(workspace: verifiedStamp, files: observedFiles, captureWorkerPID: workerPID,
+            traceConnection: diagnostics.projectScope.flatMap { currentSettings.traceConnections[$0.tracePreferenceKey] },
+            web: currentSettings.web, diagnostics: diagnostics, checkedAt: .now, webCheckedAt: webCheckedAt)
     }
 
-    func refreshPendingLinks() async {
-        guard !checkingLinks, operation == nil, let snapshot else { return }
-        let waitingForCapture = snapshot.captureEnabled == true && snapshot.workerState == "running"
-            && snapshot.sessionBindingProblem == nil && (snapshot.activities ?? 0) == 0
-        let waitingForGit = !snapshot.gitConfirmed && Self.uploadAuthorized(snapshot.uploadState)
-        let waitingForServer = snapshot.gitReceipt != nil && snapshot.serverIngested == "pending"
-        guard waitingForCapture || waitingForGit || waitingForServer else { return }
-        await refresh(reloadSessions: session == nil)
+    func refreshObservedLinks(reloadSessions: Bool = false) async {
+        guard !refreshingLinks, operation == nil, worktree != nil else { return }
+        await refresh(reloadSessions: reloadSessions || session == nil, force: false)
+    }
+
+    func reconnect() async {
+        guard let worktree else { return }
+        let service = settings.service
+        await perform("正在重新连接", refreshAfter: false) {
+            let startingCapture = LinkWorkspaceStamp.captureIsEnabled && LinkWorkspaceStamp.captureWorkerPID() == nil
+            var startError: Error?
+            if startingCapture {
+                do { _ = try await service.call(["capture", "start"], cwd: worktree.url, timeout: 15) }
+                catch { startError = error }
+            }
+            guard self.worktree == worktree else { throw CancellationError() }
+            await refresh(force: startError != nil, recheckLocal: true)
+            guard self.worktree == worktree else { throw CancellationError() }
+            if startError == nil, !startingCapture, captureAction == .reconnect ||
+                (snapshot?.projectVerified == true && session != nil && snapshot?.sessionBindingState == "not_checked") {
+                await refresh(reloadSessions: false)
+                guard self.worktree == worktree else { throw CancellationError() }
+            }
+            if snapshot?.captureEnabled == true, snapshot?.workerState != "running" {
+                if let startError { throw FormSyFailure.message("本机监听未能恢复。\(startError.localizedDescription)") }
+                return startingCapture ? "已启动本机监听，应用会自动确认状态。" : "本机监听状态待确认，请查看 Codex → 本机。"
+            }
+            if session == nil, snapshot?.projectVerified == true { return "项目已连接。请从当前工作树新建 Codex 对话。" }
+            if snapshot?.serverIngested == "ingested", snapshot?.workerState == "running" { return "本机监听正在运行，已恢复会话及入库回执。" }
+            if captureAction == .continueChat { return "本机监听正在运行。请继续所选 Codex 对话。" }
+            return "已重新检查。请按节点详情处理下一步。"
+        }
+    }
+
+    private func restoreLinkEvidence() {
+        guard let worktree else { snapshot = nil; lastRead = nil; return }
+        let key = LinkSessionKey(worktree: worktree.url, source: session?.id)
+        let stamp = LinkWorkspaceStamp(worktree: worktree.url, server: settings.server)
+        let evidence = matchingEvidence(key, stamp: stamp, settings: settings)
+        snapshot = evidence?.diagnostics
+        if evidence?.web != settings.web { snapshot?.webState = .notChecked }
+        lastRead = evidence?.checkedAt
+    }
+
+    private func rememberSession(_ id: String, in worktree: CodexWorktree) {
+        let defaults = ConnectorSettings.defaults
+        var saved = defaults.dictionary(forKey: "selectedSessionByWorktree") as? [String: String] ?? [:]
+        guard saved[worktree.url.path] != id else { return }
+        saved[worktree.url.path] = id
+        defaults.set(saved, forKey: "selectedSessionByWorktree")
+    }
+
+    private func matchingEvidence(_ key: LinkSessionKey, stamp: LinkWorkspaceStamp,
+                                  settings: ConnectorSettings) -> LinkSessionEvidence? {
+        guard let evidence = sessionEvidence[key], evidence.workspace == stamp,
+              evidence.traceConnection == evidence.diagnostics.projectScope.flatMap({ settings.traceConnections[$0.tracePreferenceKey] }) else { return nil }
+        return evidence
+    }
+
+    private func localSessionFiles(_ sessionID: String?) -> [LinkFileStamp] {
+        guard let sessionID, let path = try? FormSyService.statePath(sessionID) else { return [] }
+        let state = URL(fileURLWithPath: path, isDirectory: true)
+        return ["state.json", "native.sqlite", "native.sqlite-wal"].map { LinkFileStamp(state.appendingPathComponent($0)) }
     }
 
     private func showDiagnostics(_ diagnostics: FormSyDiagnostics, focusFirst: Bool = false) {
@@ -255,10 +544,10 @@ final class ConnectorModel {
     }
 
     func applyUpdates(_ apply: Bool) async {
-        let selectedSettings = settings
         await perform(apply ? "正在安装或更新 CLI 和 SOP" : "正在比较上游版本", refreshAfter: apply) {
-            let result = try await DailyUpdates.run(settings: selectedSettings, apply: apply)
+            let result = try await DailyUpdates.run(apply: apply)
             componentUpdateAvailable = result.updateAvailable
+            componentInstallationNeeded = !apply && result.changed && !result.updateAvailable
             updateResult = result.summary
             ConnectorSettings.defaults.set(result.summary, forKey: "lastDailyResult")
             return result.summary
@@ -271,9 +560,10 @@ final class ConnectorModel {
         checkingUpdates = true
         defer { checkingUpdates = false; lastUpdateCheck = .now }
         async let app = try? AppUpdateService().availableUpdate()
-        async let components = try? DailyUpdates.run(settings: settings, apply: false)
+        async let components = try? DailyUpdates.run(apply: false)
         if let result = await components {
             componentUpdateAvailable = result.updateAvailable
+            componentInstallationNeeded = result.changed && !result.updateAvailable
             updateResult = result.summary
         }
         applicationUpdate = await app
@@ -346,20 +636,41 @@ final class ConnectorModel {
         webEvidenceKey.map { ConnectorSettings.defaults.bool(forKey: $0) } == true || snapshot?.webState == .verified
     }
 
+    var captureAction: CaptureAction {
+        guard let data = snapshot else { return .none }
+        if data.cliVersion == nil { return .setup }
+        if data.captureEnabled == false { return .resume }
+        if data.workerState != "running" { return .reconnect }
+        if session == nil { return .newChat }
+        return (data.activities ?? 0) == 0 ? .continueChat : .none
+    }
+
     func link(_ item: LinkStage) -> LinkStatus {
         guard let data = snapshot else {
             return LinkStatus(label: "待检查", detail: "选择工作树后读取实际状态", tone: .neutral)
         }
         switch item {
         case .capture:
-            if data.cliVersion == nil { return .init(label: "缺少 CLI", detail: "安装 CLI 后检查本机采集", tone: .warning) }
-            if let count = data.activities, count > 0 {
-                return .init(label: "已有采集", detail: "这条会话的 \(count) 条活动已保存在本机", tone: .good)
+            switch captureAction {
+            case .setup:
+                return .init(label: "缺少 CLI", detail: "安装 FormSy CLI 后即可设置本机采集", tone: .warning)
+            case .resume:
+                if data.workerState == "not_configured" {
+                    return .init(label: "采集待设置", detail: "开启全局采集后即可记录 Codex 对话", tone: .warning)
+                }
+                return .init(label: "已暂停", detail: "开启全局采集后会自动检查新活动", tone: .warning)
+            case .reconnect:
+                return .init(label: "监听待恢复", detail: "使用「重新连接」检查并恢复本机监听", tone: .warning)
+            case .newChat:
+                return .init(label: "暂无会话", detail: "从当前工作树新建 Codex 对话并发送第一条消息", tone: .neutral)
+            case .continueChat:
+                return .init(label: "等候活动", detail: "监听正在运行。打开所选对话并发送一条消息", tone: .warning)
+            case .none:
+                return .init(label: "已有采集", detail: "这条会话的 \(data.activities ?? 0) 条活动已保存在本机", tone: .good)
             }
-            if data.captureEnabled == false { return .init(label: "已暂停", detail: "恢复采集后会自动检查新活动", tone: .warning) }
-            return .init(label: data.workerState == "running" ? "等候活动" : "待核验", detail: "本机监听状态 · \(data.workerState)", tone: .warning)
         case .project:
             if let project = data.projectName ?? data.projectID {
+                if data.projectVerified && session == nil { return .init(label: "项目已绑定", detail: project, tone: .good) }
                 if data.projectVerified && data.sessionBound { return .init(label: "已关联", detail: project, tone: .good) }
                 if !data.projectVerified { return .init(label: "待验证项目", detail: project, tone: .warning) }
                 return .init(label: data.sessionBindingProblem == nil ? "等候会话绑定" : "绑定需处理", detail: project, tone: .warning)
@@ -373,11 +684,14 @@ final class ConnectorModel {
             }
             return .init(label: "待绑定", detail: "选择匹配当前 Git 仓库的 FormSy 项目", tone: .warning)
         case .approval:
+            if session == nil { return .init(label: "暂无会话", detail: "选择会话后检查授权", tone: .neutral) }
             guard data.sessionBound, data.projectID != nil else {
                 return .init(label: "等待关联", detail: "会话与项目关联后检查授权", tone: .neutral)
             }
-            let confirmed = data.gitConfirmed || Self.uploadAuthorized(data.uploadState)
-            return .init(label: confirmed ? "已有授权" : "待授权", detail: confirmed ? "此会话已有上传范围或 Git 回执" : "可按范围选择已采集的活动", tone: confirmed ? .good : .neutral)
+            if data.uploadState == "revoked" { return .init(label: "授权已撤销", detail: "如需继续上传，请重新确认上传范围", tone: .warning) }
+            if data.uploadEvidenceUnavailable { return .init(label: "授权待读取", detail: "本机采集正在占用状态，保存的回执仍可查看", tone: .neutral) }
+            let confirmed = Self.uploadAuthorized(data.uploadState)
+            return .init(label: confirmed ? "已有授权" : "待授权", detail: confirmed ? "此会话已有上传范围" : "可按范围选择已采集的活动", tone: confirmed ? .good : .neutral)
         case .git:
             return .init(label: data.gitConfirmed ? "Git 已确认" : "待 Git 回执", detail: data.gitOID ?? "等待对应 Git 流的远端提交", tone: data.gitConfirmed ? .good : .neutral)
         case .server:

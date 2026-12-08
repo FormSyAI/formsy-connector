@@ -11,7 +11,8 @@ struct FormSySplitTarget: Equatable, Sendable {
     let revision: String
     let remote: String
 
-    fileprivate let source: String
+    fileprivate let source: String?
+    fileprivate let worktreeID: String?
     fileprivate let repositoryIdentity: String
     fileprivate let loopback: Bool
 
@@ -40,20 +41,35 @@ private final class FormSyGitHubMetadataRequest: NSObject, URLSessionTaskDelegat
 
 extension FormSyService {
     func splitUploadTarget(worktree: URL, sessionID: String, connectionID: String) async throws -> FormSySplitTarget {
-        guard Self.identifier(sessionID), Self.identifier(connectionID) else {
-            throw FormSyFailure.message("会话或 FormSy 连接 ID 无效。")
-        }
+        guard Self.identifier(sessionID) else { throw FormSyFailure.message("FormSy 会话 ID 无效。") }
         let state = try Self.statePath(sessionID)
         let history = try await splitDocument(["history-candidates", "--state", state, "--source-session", sessionID,
                                                "--repo", worktree.path, "--limit", "1"], cwd: worktree)
-        let binding = try await splitDocument(["project", "show", "--json"], cwd: worktree)
-        let code = try await splitDocument(["project", "local-identity", "--worktree", worktree.path], cwd: worktree)
-        let selectedServer = server.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard history["source_session_id"] as? String == sessionID,
               let sourceRepository = history["repository_identity"] as? String, sourceRepository.hasPrefix("git:"),
-              let origin = binding["origin"] as? String, selectedServer.isEmpty || selectedServer == origin,
+              let worktreeID = history["worktree_id"] as? String, Self.splitDigest(worktreeID) else {
+            throw FormSyFailure.message("会话与当前工作树不匹配。")
+        }
+        return try await privateTraceTarget(worktree: worktree, connectionID: connectionID, sessionID: sessionID,
+                                            sourceRepository: sourceRepository, worktreeID: worktreeID)
+    }
+
+    func verifyProjectTrace(worktree: URL, project: FormSyProjectScope, connectionID: String) async throws -> FormSyUploadTarget {
+        try await privateTraceTarget(worktree: worktree, connectionID: connectionID, expectedProject: project).target
+    }
+
+    private func privateTraceTarget(worktree: URL, connectionID: String, expectedProject: FormSyProjectScope? = nil,
+                                    sessionID: String? = nil, sourceRepository: String? = nil,
+                                    worktreeID: String? = nil) async throws -> FormSySplitTarget {
+        guard Self.identifier(connectionID) else { throw FormSyFailure.message("FormSy 连接 ID 无效。") }
+        let receipt = try await splitDocument(["project", "show", "--json"], cwd: worktree)
+        let binding = receipt["binding"] as? JSON ?? receipt
+        let code = try await splitDocument(["project", "local-identity", "--worktree", worktree.path], cwd: worktree)
+        let selectedServer = server.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let origin = binding["origin"] as? String, selectedServer.isEmpty || selectedServer == origin,
               let instance = binding["server_id"] as? String, UUID(uuidString: instance) != nil,
               let project = binding["project_id"] as? String, Self.identifier(project),
+              expectedProject == nil || expectedProject == FormSyProjectScope(serverID: instance, projectID: project),
               let repositoryID = binding["repository_id"] as? String,
               let checkoutRemote = code["remote_url"] as? String, let checkoutRepository = Self.gitHubRepository(checkoutRemote) else {
             throw FormSyFailure.message("请先核验选定会话、工作树和 Git 仓库对应的 FormSy 项目。")
@@ -72,10 +88,13 @@ extension FormSyService {
               let revision = scope["context_revision"] as? String, Self.splitDigest(revision),
               let codeRemote = scope["code_remote"] as? String, let codeRepository = Self.gitHubRepository(codeRemote),
               codeRepository.caseInsensitiveCompare(checkoutRepository) == .orderedSame,
-              "git:" + Self.splitSHA(codeRemote.hasSuffix(".git") ? String(codeRemote.dropLast(4)) : codeRemote) == sourceRepository,
               let dataRemote = scope["data_remote"] as? String, dataRemote.hasPrefix("https://github.com/"),
               let dataRepository = Self.gitHubRepository(dataRemote), dataRepository.caseInsensitiveCompare(codeRepository) != .orderedSame else {
             throw FormSyFailure.message("这个连接没有为选定代码仓库使用独立的 GitHub Trace 目标，或未启用正文同步。")
+        }
+        let repositoryIdentity = "git:" + Self.splitSHA(codeRemote.hasSuffix(".git") ? String(codeRemote.dropLast(4)) : codeRemote)
+        guard sourceRepository == nil || sourceRepository == repositoryIdentity else {
+            throw FormSyFailure.message("会话的代码仓库与 Trace 连接不匹配。")
         }
         let access = try await Self.gitHubRepositoryAccess(dataRepository)
         guard access.visibility == "private", access.canPush else {
@@ -83,14 +102,15 @@ extension FormSyService {
         }
         let target = FormSyUploadTarget(repositoryURL: "https://github.com/\(dataRepository)", visibility: "private", connectionID: connectionID)
         return FormSySplitTarget(target: target, origin: origin, instance: instance, project: project, connection: connectionID,
-                                 revision: revision, remote: dataRemote, source: sessionID, repositoryIdentity: sourceRepository, loopback: loopback)
+                                 revision: revision, remote: dataRemote, source: sessionID, worktreeID: worktreeID,
+                                 repositoryIdentity: repositoryIdentity, loopback: loopback)
     }
 
-    func splitUpload(target: FormSySplitTarget, worktree: URL, sessionID: String, activityIDs: [String],
+    func splitUpload(target: FormSySplitTarget, worktree: URL, sessionID: String, selection: FormSyUploadSelection,
                      allowNewConsent: Bool) async throws -> FormSyUploadReceipt {
-        let ids = Array(Set(activityIDs)).sorted()
-        guard target.source == sessionID, !ids.isEmpty, ids.count <= 100, ids.allSatisfy(Self.splitDigest) else {
-            throw FormSyFailure.message("请选择该会话的 1 至 100 条历史消息。")
+        let ids = try selection.validatedIDs()
+        guard target.source == sessionID, let worktreeID = target.worktreeID else {
+            throw FormSyFailure.message("已确认的上传目标不属于这条会话。")
         }
         let current = try await splitUploadTarget(worktree: worktree, sessionID: sessionID, connectionID: target.connection)
         guard current == target else { throw FormSyFailure.message("已确认的 Trace 目标发生变化，请重新选择。") }
@@ -112,22 +132,25 @@ extension FormSyService {
         guard status["upload_revoked"] as? Bool == false, status["requires_reauthorization"] as? Int == 0 else {
             throw FormSyFailure.message("这条会话的上传授权已撤销或需要重新授权。")
         }
-        guard status["pending"] as? Int == 0 else {
-            throw FormSyFailure.message("此会话已有未确认的发布。请先核对该次回执，再提交其他活动。")
+        guard let pending = status["pending"] as? Int, pending >= 0 else {
+            throw FormSyFailure.message("无法读取此会话的待传状态。")
         }
         let existing = status["consent"] as? JSON
+        guard pending == 0 || existing != nil else {
+            throw FormSyFailure.message("此会话有待确认的发布，但未能核验对应授权。")
+        }
         guard existing != nil || allowNewConsent else {
             throw FormSyFailure.message("首次上传需要明确授权当前会话的后续活动。")
         }
         if let existing {
             guard status["scope_revision"] as? String == target.revision, existing["source_session_id"] as? String == sessionID,
                   existing["repository_identity"] as? String == target.repositoryIdentity,
-                  existing["history_approved"] as? Bool == false, existing["tool_upload"] as? Bool == false,
+                  existing["worktree_id"] as? String == worktreeID, existing["tool_upload"] as? Bool == false,
                   let revision = existing["revision"] as? String, UUID(uuidString: revision) != nil else {
                 throw FormSyFailure.message("已有上传授权与当前工作树、目标或消息范围不同。")
             }
         }
-        try await checkSplitHistory(ids, worktree: worktree, sessionID: sessionID)
+        if !selection.includesAll { try await checkSplitHistory(ids, worktree: worktree, sessionID: sessionID) }
 
         let data = try await Self.splitDataCheckout(target: target, directory: directory, git: git)
         let transport = readArgs + ["--repo", data.path, "--remote", target.remote, "--scope-helper", helper.path]
@@ -141,10 +164,14 @@ extension FormSyService {
                 throw FormSyFailure.message("当前会话的隐私策略无法核验。")
             }
             let key = Self.splitSHA("\(sessionID):\(target.revision)")
+            let historyFlag = selection.includesAll ? ["--approve-history"] : []
             let approval = try await splitDocument(["upload-approve"] + transport + ["--id", "connector-first-\(key)",
-                                                       "--privacy-policy", policy], cwd: worktree, timeout: 75)
+                                                       "--privacy-policy", policy] + historyFlag, cwd: worktree, timeout: 75)
             guard approval["status"] as? String == "approved", let granted = approval["consent"] as? JSON,
-                  granted["source_session_id"] as? String == sessionID, granted["history_approved"] as? Bool == false,
+                  granted["source_session_id"] as? String == sessionID,
+                  granted["repository_identity"] as? String == target.repositoryIdentity,
+                  granted["worktree_id"] as? String == worktreeID,
+                  granted["history_approved"] as? Bool == selection.includesAll,
                   granted["tool_upload"] as? Bool == false,
                   let revision = granted["revision"] as? String, UUID(uuidString: revision) != nil else {
                 throw FormSyFailure.message("FormSy 未返回与当前会话和范围相符的授权回执。")
@@ -152,28 +179,36 @@ extension FormSyService {
             consent = revision
         }
 
-        let key = Self.splitSHA(consent + ids.joined())
-        let historical = try await splitDocument(["history-approve"] + sourceArgs + ["--repo", worktree.path,
-            "--consent-revision", consent, "--id", "connector-history-\(key)",
-            "--activity-ids", ids.joined(separator: ","), "--approve-history", "--allow-upload"], cwd: worktree)
-        guard historical["status"] as? String == "approved", (historical["activity_ids"] as? [String])?.sorted() == ids else {
-            throw FormSyFailure.message("FormSy 未确认这组精确的历史消息。")
+        let syncArgs = ["sync"] + transport + ["--consent-revision", consent]
+        if pending > 0 {
+            let retry = try await splitDocument(syncArgs + ["--frozen-only"], cwd: worktree, timeout: 540)
+            guard retry["status"] as? String == "frozen_refs_confirmed" || retry["git_uploaded"] as? Bool == true else {
+                throw FormSyFailure.message("原有 Git 发布尚未确认。")
+            }
+        }
+        if existing != nil || !selection.includesAll {
+            try await approveHistory(worktree: worktree, sessionID: sessionID, state: state,
+                                     revision: consent, selection: selection, keyPrefix: "connector-history")
         }
 
-        let published: CommandOutput
+        let receipt: JSON
         do {
-            published = try await CommandRunner.run(helper, ["sync"] + transport + ["--consent-revision", consent],
-                                                    cwd: worktree, environment: Self.environment, timeout: 170)
+            receipt = try await syncSession(syncArgs, worktree: worktree, followReading: selection.includesAll)
         } catch is CancellationError {
             throw CancellationError()
         } catch {
             throw FormSyFailure.message("Git 发布结果待核验。请先刷新回执，再处理本次上传。")
         }
-        guard published.status == 0, let receipt = try? Self.document(published.stdout), receipt["git_uploaded"] as? Bool == true else {
-            throw FormSyFailure.message("CLI 尚未确认本次 Git 发布。已有授权与排队数据仍可查验，请先刷新回执。")
-        }
         let previous = Set(Self.splitStreamHeads(status))
         let heads = Self.splitStreamHeads(receipt).filter { !previous.contains($0) }
+        let historyPending = receipt["approved_selection_complete"] as? Bool == false
+        if selection.includesAll, heads.isEmpty, receipt["uploaded_now"] as? Int == 0,
+           receipt["status"] as? String == "nothing_to_upload" || receipt["approved_selection_complete"] is Bool {
+            return FormSyUploadReceipt(status: historyPending ? "history_pending" : "nothing_to_upload", gitOID: nil)
+        }
+        guard receipt["git_uploaded"] as? Bool == true else {
+            throw FormSyFailure.message("CLI 尚未确认本次 Git 发布。已有授权与排队数据仍可查验，请先刷新回执。")
+        }
         guard let newest = heads.first else {
             throw FormSyFailure.message("CLI 尚未返回本次发布的新 Git 流回执。请先刷新回执。")
         }
@@ -191,7 +226,8 @@ extension FormSyService {
             item["status"] as? String == "ingested" && item["ref"] as? String == head.ref &&
                 item["oid"] as? String == head.oid && item["expected_sequence"] as? Int == head.sequence
         } }
-        return FormSyUploadReceipt(status: confirmed ? "server_ingested" : "git_confirmed_server_pending", gitOID: newest.oid)
+        let transferStatus = historyPending ? "history_pending" : confirmed ? "server_ingested" : "git_confirmed_server_pending"
+        return FormSyUploadReceipt(status: transferStatus, gitOID: newest.oid)
     }
 
     private func checkSplitHistory(_ ids: [String], worktree: URL, sessionID: String) async throws {

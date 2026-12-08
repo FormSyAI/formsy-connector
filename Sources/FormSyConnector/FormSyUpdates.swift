@@ -18,7 +18,7 @@ private enum FormSyUpstream: String {
 }
 
 extension FormSyService {
-    func installOrUpdate(worktree: URL?, apply: Bool = true) async throws -> FormSyUpdateResult {
+    func installOrUpdate(apply: Bool = true) async throws -> FormSyUpdateResult {
         guard let git = CommandRunner.locate("git") else {
             throw FormSyFailure.message("需要 Git。请先安装 macOS 命令行工具。")
         }
@@ -52,8 +52,8 @@ extension FormSyService {
         let python = try await Self.python()
         let installedCapture = try? Self.document((try await call(["capture", "status"])).stdout)
         let preserveDisabled = installedCapture?["enabled"] as? Bool == false && installedCapture?["reason"] as? String != "not_installed"
-        if !differs, let worktree, !preserveDisabled {
-            try await setup(worktree: worktree, upgrade: true)
+        if !differs, !preserveDisabled {
+            try await setup(upgrade: true)
             return FormSyUpdateResult(summary: "已装配到 Codex · \(revisions)", cliCommit: cliCommit, sopCommit: sopCommit, changed: true)
         }
 
@@ -110,9 +110,7 @@ extension FormSyService {
             throw FormSyFailure.message("安装回执已返回，当前 FormSy 入口仍未加载新版本。")
         }
         if !preserveDisabled {
-            var args = ["setup", "codex", "--codex-home", Self.codexHome.path, "--python", python.path, "--upgrade", "--json"]
-            if let worktree { args += ["--worktree", worktree.path] }
-            _ = try await call(args, cwd: worktree, timeout: 800)
+            try await setup(upgrade: true)
         }
         let actualSOP = try Self.document((try await call(["sop", "runtime", "status"])).stdout)
         guard actualSOP["installed"] as? Bool == true, actualSOP["source_commit"] as? String == sopCommit else {

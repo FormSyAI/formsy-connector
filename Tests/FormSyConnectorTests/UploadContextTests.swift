@@ -45,4 +45,37 @@ struct UploadContextTests {
         #expect(FormSyService.uploadReceipt(["reference": ["oid": hash]]).gitOID == hash)
         #expect(FormSyService.uploadReceipt(["stream_oid": "pending"]).gitOID == nil)
     }
+
+    @Test func allHistoryUsesAStableGrantWithoutAdditionalPermissions() throws {
+        let args = try FormSyUploadSelection.all.historyArguments(revision: revision, keyPrefix: "connector")
+        let replay = try FormSyUploadSelection.all.historyArguments(revision: revision, keyPrefix: "connector")
+        #expect(args == replay)
+        #expect(Array(args.suffix(3)) == ["--approve-history", "--allow-upload", "--all"])
+        #expect(!args.contains("--activity-ids"))
+        #expect(!args.contains("--allow-tool-upload"))
+        #expect(!args.contains("--allow-code"))
+        #expect(!args.contains("--allow-material-upload"))
+    }
+
+    @Test func explicitHistoryKeepsAValidatedSelection() throws {
+        let a = String(repeating: "a", count: 64)
+        let b = String(repeating: "b", count: 64)
+        let args = try FormSyUploadSelection.selected([b, b, a]).historyArguments(revision: revision, keyPrefix: "connector")
+        #expect(Array(args.suffix(2)) == ["--activity-ids", "\(a),\(b)"])
+        #expect(!args.contains("--all"))
+        #expect(throws: FormSyFailure.self) { try FormSyUploadSelection.selected([]).validatedIDs() }
+        #expect(throws: FormSyFailure.self) { try FormSyUploadSelection.selected(["invalid"]).validatedIDs() }
+    }
+
+    @Test func pendingHistoryIsBoundedByTheFirstReadingSnapshot() {
+        let partial: [String: Any] = ["approved_selection_complete": false, "reading_records_unscanned": 475,
+                                     "reading_sealed_through": 900, "stream_oid": String(repeating: "a", count: 40)]
+        #expect(FormSyService.pendingReadingCursor(partial, through: 1200) == 900)
+        #expect(FormSyService.pendingReadingCursor(partial, through: 900) == nil)
+        #expect(FormSyService.uploadReceipt(partial).status == "history_pending")
+        #expect(FormSyService.uploadReceipt(partial).gitOID != nil)
+        let stopped: [String: Any] = ["approved_selection_complete": false, "reading_records_unscanned": 0,
+                                     "reading_sealed_through": 900]
+        #expect(FormSyService.pendingReadingCursor(stopped, through: 1200) == nil)
+    }
 }

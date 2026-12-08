@@ -39,12 +39,14 @@ struct ConnectorApp: App {
 
 enum ConnectorSheet: Identifiable {
     case settings, setup, project, upload, rename(CodexSession)
+    case projectTrace(FormSyProjectScope, CodexWorktree)
 
     var id: String {
         switch self {
         case .settings: "settings"
         case .setup: "setup"
         case .project: "project"
+        case .projectTrace(let project, _): "project-trace:\(project.tracePreferenceKey)"
         case .upload: "upload"
         case .rename(let session): "rename:\(session.id)"
         }
@@ -81,6 +83,7 @@ struct ConnectorView: View {
     @ConnectorState private var sheet: ConnectorSheet?
     @ConnectorState private var didLoadWorkspace = false
     @Environment(\.scenePhase) private var phase
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         HStack(spacing: 0) {
@@ -128,6 +131,7 @@ struct ConnectorView: View {
             case .settings: SettingsSheet(model: model)
             case .setup: SetupSheet(model: model)
             case .project: ProjectSheet(model: model)
+            case .projectTrace(let project, let tree): ProjectTraceSheet(model: model, project: project, worktree: tree)
             case .upload: UploadSheet(model: model)
             case .rename(let session): RenameSheet(model: model, session: session)
             }
@@ -151,31 +155,20 @@ struct ConnectorView: View {
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(15)) }
                 catch { return }
-                await model.refreshPendingLinks()
+                await model.refreshObservedLinks()
             }
         }
         .onChange(of: phase) { _, next in
             if next == .active, model.operation == nil {
                 Task { await model.checkUpdates() }
-                if model.worktree != nil { Task { await model.refresh() } }
+                if model.worktree != nil { Task { await model.refreshObservedLinks(reloadSessions: true) } }
             }
         }
     }
 
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 13) {
-            HStack(spacing: 10) {
-                Image(systemName: "point.3.connected.trianglepath.dotted")
-                    .font(.title2.weight(.semibold))
-                    .frame(width: 39, height: 39)
-                    .foregroundStyle(.white)
-                    .background(.blue.gradient, in: RoundedRectangle(cornerRadius: 11))
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("FormSy").font(.headline)
-                    Text("Connector").font(.caption).foregroundStyle(.secondary)
-                }
-            }
-            .padding(.vertical, 4)
+            wordmark.padding(.vertical, 4)
             Button { Task { await model.chooseRepository() } } label: {
                 Label("打开 Git 仓库…", systemImage: "folder.badge.plus").frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -186,7 +179,9 @@ struct ConnectorView: View {
                     Text("工作树").font(.caption.weight(.semibold)).foregroundStyle(.secondary).padding(.top, 5)
                     ForEach(model.worktrees) { tree in
                         Button { Task { await model.selectWorktree(tree) } } label: {
-                            sidebarRow(tree.name, subtitle: tree.branch ?? "分离的 HEAD", icon: "arrow.triangle.branch", selected: model.worktree?.id == tree.id)
+                            let kind = tree.id == model.worktrees.first?.id ? "主工作树" : "链接工作树"
+                            sidebarRow(tree.name, subtitle: "\(kind) · \(tree.branch ?? "分离的 HEAD")",
+                                       icon: "arrow.triangle.branch", selected: model.worktree?.id == tree.id)
                         }
                         .buttonStyle(.plain)
                         .help(tree.url.path)
@@ -238,6 +233,25 @@ struct ConnectorView: View {
         }
         .padding(14)
         .background(Color(nsColor: .underPageBackgroundColor).opacity(0.36))
+    }
+
+    private var wordmark: some View {
+        let ink = colorScheme == .dark
+            ? Color(red: 238 / 255, green: 242 / 255, blue: 248 / 255)
+            : Color(red: 24 / 255, green: 35 / 255, blue: 53 / 255)
+        let blue = colorScheme == .dark
+            ? Color(red: 163 / 255, green: 201 / 255, blue: 1)
+            : Color(red: 34 / 255, green: 93 / 255, blue: 166 / 255)
+        let form = Text("FORM").foregroundColor(ink)
+        let sy = Text("SY").foregroundColor(blue)
+        return VStack(alignment: .leading, spacing: 1) {
+            Text("\(form)\(sy)")
+                .font(.system(size: 24, weight: .heavy))
+                .tracking(-0.72)
+                .accessibilityLabel("FormSy")
+            Text("Connector").font(.caption).foregroundStyle(.secondary)
+        }
+        .accessibilityElement(children: .combine)
     }
 
     private func updateRow(_ title: String, action: @escaping () -> Void) -> some View {
@@ -308,6 +322,11 @@ struct ConnectorView: View {
             Label("连接诊断", systemImage: "point.3.connected.trianglepath.dotted").font(.headline)
             Spacer()
             Button { sheet = .setup } label: { Label("组件状态", systemImage: "shippingbox") }
+            if model.worktree != nil {
+                Button { Task { await model.reconnect() } } label: { Label("重新连接", systemImage: "arrow.clockwise.circle") }
+                    .help("恢复本机监听并继续检查所选会话，优先沿用已有回执")
+                    .disabled(model.operation != nil)
+            }
             Button { Task { await model.refresh() } } label: { Label("刷新", systemImage: "arrow.clockwise") }
                 .keyboardShortcut("r")
                 .disabled(model.worktree == nil || model.operation != nil)
@@ -323,7 +342,7 @@ struct ConnectorView: View {
                 HStack(spacing: 8) {
                     Button { model.openNewChat() } label: { Label("新建 Codex 对话", systemImage: "plus") }
                         .disabled(model.worktree == nil)
-                    Button { sheet = .upload } label: { Label("上传已有采集", systemImage: "arrow.up") }
+                    Button { sheet = .upload } label: { Label("上传会话…", systemImage: "arrow.up") }
                         .disabled(model.session == nil || model.operation != nil)
                 }
                 .controlSize(.large)
@@ -440,8 +459,8 @@ struct ConnectorView: View {
             if let info = data {
                 switch selected {
                 case .capture:
-                    facts([("CLI", info.cliVersion ?? "未安装"), ("SOP", info.sopVersion ?? "未就绪"), ("监听进程", info.workerState), ("会话活动", info.activities.map { "\($0) 条" } ?? "尚未发现")])
-                    Button("检查安装与采集") { sheet = .setup }
+                    facts([("CLI", info.cliVersion ?? "未安装"), ("SOP", info.sopVersion ?? "未就绪"), ("会话活动", info.activities.map { "\($0) 条" } ?? "尚未发现")])
+                    captureNextStep
                 case .project:
                     facts([("工作树", model.worktree?.name ?? "—"), ("Git 仓库", info.repository ?? info.remote ?? "尚未读取"), ("项目", info.projectName ?? info.projectID ?? "未关联"), ("会话绑定", model.session == nil ? "未选择会话" : info.sessionBound ? "已绑定" : "待核验")])
                     if info.projectID == nil {
@@ -467,9 +486,14 @@ struct ConnectorView: View {
                         Text("发送第一条 Codex 消息后，应用会自动检查采集和绑定。")
                             .font(.caption).foregroundStyle(.secondary)
                     }
+                    if let project = info.projectScope, let tree = model.worktree {
+                        Button(model.traceConnectionID.isEmpty ? "配置项目私有 Trace…" : "更改项目私有 Trace…") {
+                            sheet = .projectTrace(project, tree)
+                        }
+                    }
                 case .approval:
                     facts([("FormSy 账号", info.account ?? info.authState), ("上传状态", info.uploadState), ("会话", model.session?.title ?? "未选择")])
-                    Button("选择要上传的活动…") { sheet = .upload }.disabled(!info.sessionBound || info.projectID == nil)
+                    Button("上传会话…") { sheet = .upload }.disabled(!info.sessionBound || info.projectID == nil)
                 case .git:
                     facts([("连接", info.connectionID ?? "待配置"), ("Git 提交", info.gitOID ?? "等待回执")])
                 case .server:
@@ -488,6 +512,29 @@ struct ConnectorView: View {
         .padding(14)
         .disabled(model.operation != nil)
         .connectorCard()
+    }
+
+    @ViewBuilder private var captureNextStep: some View {
+        switch model.captureAction {
+        case .setup:
+            Button("安装 FormSy CLI…") { sheet = .setup }
+        case .resume:
+            Button("开启全局采集") { Task { await model.setCapture(true) } }
+        case .reconnect:
+            Button("重新连接") { Task { await model.reconnect() } }
+        case .newChat:
+            Button("新建 Codex 对话") { model.openNewChat() }
+        case .continueChat:
+            Text("收到活动后，Connector 会自动继续检查项目绑定。")
+                .font(.caption).foregroundStyle(.secondary)
+            if let chat = model.session {
+                Button("打开所选 Codex 对话") { model.open(chat) }
+                    .buttonStyle(.borderedProminent)
+            }
+            Button("已发消息，重新检查") { Task { await model.refresh(force: false, recheckLocal: true) } }
+        case .none:
+            EmptyView()
+        }
     }
 
     private func facts(_ entries: [(String, String)]) -> some View {
