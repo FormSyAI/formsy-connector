@@ -35,10 +35,11 @@ enum CommandRunner {
         _ arguments: [String],
         cwd: URL? = nil,
         environment: [String: String] = [:],
-        timeout: TimeInterval = 25
+        timeout: TimeInterval = 25,
+        terminationGrace: TimeInterval = 1
     ) async throws -> CommandOutput {
         let task = Task.detached(priority: .utility) {
-            try execute(executable, arguments, cwd: cwd, environment: environment, timeout: timeout)
+            try execute(executable, arguments, cwd: cwd, environment: environment, timeout: timeout, terminationGrace: terminationGrace)
         }
         return try await withTaskCancellationHandler {
             try await task.value
@@ -48,7 +49,8 @@ enum CommandRunner {
     }
 
     private static func execute(
-        _ executable: URL, _ arguments: [String], cwd: URL?, environment: [String: String], timeout: TimeInterval
+        _ executable: URL, _ arguments: [String], cwd: URL?, environment: [String: String],
+        timeout: TimeInterval, terminationGrace: TimeInterval
     ) throws -> CommandOutput {
         try Task.checkCancellation()
         let manager = FileManager.default
@@ -95,7 +97,7 @@ enum CommandRunner {
         while process.isRunning {
             if Task.isCancelled || ProcessInfo.processInfo.systemUptime >= deadline {
                 process.terminate()
-                let grace = ProcessInfo.processInfo.systemUptime + 1
+                let grace = ProcessInfo.processInfo.systemUptime + terminationGrace
                 while isRunning() && ProcessInfo.processInfo.systemUptime < grace {
                     Thread.sleep(forTimeInterval: 0.04)
                 }
