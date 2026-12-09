@@ -35,6 +35,12 @@ struct FormSyDiagnostics {
     var serverOrigin: String?
     var serverInstanceID: String?
     var notes = [String]()
+
+    func needsSessionBinding(exactWorktree: Bool) -> Bool {
+        projectVerified && captureEnabled == true &&
+            (sessionBindingState == "awaiting_binding" ||
+                (sessionBindingState == "not_collected" && exactWorktree))
+    }
 }
 
 struct FormSyGitReceipt: Codable, Equatable {

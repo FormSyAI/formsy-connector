@@ -23,6 +23,34 @@ struct SessionVerificationTests {
         ]
     }
 
+    @Test func continuesBindingAfterAnEarlierFailure() {
+        var diagnostics = FormSyDiagnostics()
+        diagnostics.projectScope = .init(serverID: "server", projectID: "project")
+        diagnostics.captureEnabled = true
+        diagnostics.sessionBindingState = "awaiting_binding"
+        diagnostics.hasCapturedActivities = true
+        diagnostics.sessionBindingProblem = "Temporary state busy"
+        #expect(diagnostics.needsSessionBinding(exactWorktree: true))
+
+        diagnostics.sessionBindingState = "bound"
+        #expect(!diagnostics.needsSessionBinding(exactWorktree: true))
+    }
+
+    @Test func bootstrapsOnlyAnExactUncollectedSourceAndRequiresAProject() {
+        var diagnostics = FormSyDiagnostics()
+        diagnostics.projectScope = .init(serverID: "server", projectID: "project")
+        diagnostics.captureEnabled = true
+        diagnostics.sessionBindingState = "not_collected"
+        #expect(diagnostics.needsSessionBinding(exactWorktree: true))
+        #expect(!diagnostics.needsSessionBinding(exactWorktree: false))
+
+        diagnostics.captureEnabled = false
+        #expect(!diagnostics.needsSessionBinding(exactWorktree: true))
+        diagnostics.captureEnabled = true
+        diagnostics.projectScope = nil
+        #expect(!diagnostics.needsSessionBinding(exactWorktree: true))
+    }
+
     @Test func keepsCountsAndActorEvidenceIndependent() throws {
         let report = try #require(FormSySessionVerification(response))
         #expect(report.indexedTurns == 4)
