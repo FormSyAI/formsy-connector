@@ -239,6 +239,7 @@ final class ConnectorModel {
     @ObservationIgnored private var sessionEvidence: [LinkSessionKey: LinkSessionEvidence] = [:]
     @ObservationIgnored private var openingChat: UUID?
     @ObservationIgnored private var pendingNewChat: PendingCodexChat?
+    var chatLaunchStatus: String?
     @ObservationIgnored private var requiresSessionChoice = false
     private var refreshingLinks = false
     private var nextCaptureAttempt: ContinuousClock.Instant?
@@ -395,6 +396,7 @@ final class ConnectorModel {
         if let selected, untrackedWorktreeIDs.contains(selected.id) { return }
         openingChat = nil
         pendingNewChat = nil
+        chatLaunchStatus = nil
         requiresSessionChoice = false
         selectionRevision = UUID()
         refreshingLinks = false
@@ -422,6 +424,7 @@ final class ConnectorModel {
         guard let worktree else { return }
         openingChat = nil
         pendingNewChat = nil
+        chatLaunchStatus = nil
         requiresSessionChoice = false
         guard session?.id != selected.id else { return }
         session = selected
@@ -455,13 +458,16 @@ final class ConnectorModel {
                 if let pending = pendingNewChat {
                     switch pending.match(available, in: worktree, now: .now) {
                     case .waiting: break
-                    case .expired: pendingNewChat = nil
+                    case .expired:
+                        pendingNewChat = nil
+                        chatLaunchStatus = "尚未检测到新会话。可在 Codex 为当前工作树新建聊天。"
                     case .ambiguous:
                         pendingNewChat = nil
                         requiresSessionChoice = true
-                        notice = "发现多个新会话，请选择要查看的会话。"
+                        chatLaunchStatus = "发现多个新会话，请选择要查看的会话。"
                     case .found(let newChat):
                         pendingNewChat = nil
+                        chatLaunchStatus = nil
                         session = newChat
                     }
                 }
@@ -614,7 +620,6 @@ final class ConnectorModel {
 
     func refreshObservedLinks(reloadSessions: Bool = false) async {
         guard !refreshingLinks, operation == nil, worktree != nil else { return }
-        if pendingNewChat?.hasExpired(at: .now) == true { pendingNewChat = nil }
         await refresh(reloadSessions: reloadSessions || session == nil || pendingNewChat != nil, force: false)
     }
 
@@ -811,6 +816,8 @@ final class ConnectorModel {
         openingChat = request
         pendingNewChat = nil
         requiresSessionChoice = false
+        notice = nil
+        chatLaunchStatus = "正在向 Codex 请求新建对话…"
         Task {
             let baseline = try? await codex.sessions(in: worktree.url)
             guard openingChat == request else { return }
@@ -829,10 +836,15 @@ final class ConnectorModel {
                 configuration.activates = true
                 _ = try await workspace.open([url], withApplicationAt: appURL, configuration: configuration)
                 guard openingChat == request else { return }
-                notice = "已向 Codex 请求新建对话。请在新聊天中发送第一条消息，Connector 会检查会话绑定。"
+                if pendingNewChat != nil {
+                    chatLaunchStatus = "等待检测 Codex 新会话。请在新聊天中发送第一条消息。"
+                } else if baseline == nil {
+                    chatLaunchStatus = "已发起新建请求。请在 Codex 确认是新聊天，再回到这里选择会话。"
+                }
             } catch {
                 guard openingChat == request else { return }
                 pendingNewChat = nil
+                chatLaunchStatus = nil
                 problem = "无法打开 Codex 新对话。请确认 ChatGPT 桌面应用已安装并打开 Codex。"
             }
         }
@@ -851,7 +863,10 @@ final class ConnectorModel {
         }
     }
 
-    var webSessionURL: URL? {
+    var webSessionURL: URL? { webSessionURL(view: "reading") }
+    var webActivitiesURL: URL? { webSessionURL(view: "activities") }
+
+    private func webSessionURL(view: String) -> URL? {
         guard let snapshot, snapshot.serverIngested == "ingested", let projectID = snapshot.projectID,
               let sessionID = snapshot.formsySessionID, let connectionID = snapshot.connectionID,
               let origin = ConnectorSettings.origin(settings.web.isEmpty ? snapshot.serverOrigin ?? settings.server : settings.web) else { return nil }
@@ -859,7 +874,7 @@ final class ConnectorModel {
             .appendingPathComponent("sessions").appendingPathComponent(sessionID)
         var link = URLComponents(url: path, resolvingAgainstBaseURL: false)
         link?.queryItems = [.init(name: "source", value: "native"), .init(name: "connection", value: connectionID),
-                            .init(name: "view", value: "reading")]
+                            .init(name: "view", value: view)]
         return link?.url
     }
 

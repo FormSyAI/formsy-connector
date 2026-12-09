@@ -139,7 +139,7 @@ extension FormSyService {
         guard pending == 0 || existing != nil else {
             throw FormSyFailure.message("此会话有待确认的发布，但未能核验对应授权。")
         }
-        guard existing != nil || allowNewConsent else {
+        guard existing != nil || (!selection.isApprovedOnly && allowNewConsent) else {
             throw FormSyFailure.message("首次上传需要明确授权当前会话的后续活动。")
         }
         if let existing {
@@ -150,7 +150,10 @@ extension FormSyService {
                 throw FormSyFailure.message("已有上传授权与当前工作树、目标或消息范围不同。")
             }
         }
-        if !selection.includesAll { try await checkSplitHistory(ids, worktree: worktree, sessionID: sessionID) }
+        if selection.isFutureOnly, existing != nil {
+            return FormSyUploadReceipt(status: "future_authorized", gitOID: nil)
+        }
+        if case .selected = selection { try await checkSplitHistory(ids, worktree: worktree, sessionID: sessionID) }
 
         let context = try await splitLocalDocument(["context"] + sourceArgs + ["--repo", worktree.path], cwd: worktree)
         let taskArgs = try Self.uploadTaskArguments(context, source: sessionID, worktree: worktree,
@@ -173,7 +176,7 @@ extension FormSyService {
                 throw FormSyFailure.message("当前会话的隐私策略无法核验。")
             }
             let key = Self.splitSHA("\(sessionID):\(target.revision)")
-            let historyFlag = selection.includesAll ? ["--approve-history"] : []
+            let historyFlag = selection.includesAll ? ["--approve-history"] : selection.isFutureOnly ? ["--future-only"] : []
             let approval = try await splitDocument(["upload-approve"] + transport + ["--id", "connector-first-\(key)",
                                                        "--privacy-policy", policy] + historyFlag, cwd: worktree, timeout: 75)
             guard approval["status"] as? String == "approved", let granted = approval["consent"] as? JSON,
@@ -188,6 +191,8 @@ extension FormSyService {
             consent = revision
         }
 
+        if selection.isFutureOnly { return FormSyUploadReceipt(status: "future_authorized", gitOID: nil) }
+
         let syncArgs = ["sync"] + transport + ["--consent-revision", consent]
         if pending > 0 {
             let retry = try await splitDocument(syncArgs + ["--frozen-only"], cwd: worktree, timeout: 540)
@@ -195,14 +200,14 @@ extension FormSyService {
                 throw FormSyFailure.message("原有 Git 发布尚未确认。")
             }
         }
-        if existing != nil || !selection.includesAll {
+        if !selection.isApprovedOnly && (existing != nil || !selection.includesAll) {
             try await approveHistory(worktree: worktree, sessionID: sessionID, state: state,
                                      revision: consent, selection: selection, keyPrefix: "connector-history")
         }
 
         let receipt: JSON
         do {
-            receipt = try await syncSession(syncArgs, worktree: worktree, followReading: selection.includesAll)
+            receipt = try await syncSession(syncArgs, worktree: worktree, followReading: true)
         } catch is CancellationError {
             throw CancellationError()
         } catch FormSyFailure.message("native_publication_actor_changed") {
@@ -213,7 +218,7 @@ extension FormSyService {
         let previous = Set(Self.splitStreamHeads(status))
         let heads = Self.splitStreamHeads(receipt).filter { !previous.contains($0) }
         let historyPending = receipt["approved_selection_complete"] as? Bool == false
-        if selection.includesAll, heads.isEmpty, receipt["uploaded_now"] as? Int == 0,
+        if heads.isEmpty, receipt["uploaded_now"] as? Int == 0,
            receipt["status"] as? String == "nothing_to_upload" || receipt["approved_selection_complete"] is Bool {
             return FormSyUploadReceipt(status: historyPending ? "history_pending" : "nothing_to_upload", gitOID: nil)
         }

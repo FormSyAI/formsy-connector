@@ -378,6 +378,8 @@ struct RenameSheet: View {
 @MainActor
 struct UploadSheet: View {
     let model: ConnectorModel
+    let tree: CodexWorktree
+    let chat: CodexSession
     @Environment(\.dismiss) private var dismiss
     @ConnectorState private var chooseActivities = false
     @ConnectorState private var activitiesLoaded = false
@@ -393,6 +395,7 @@ struct UploadSheet: View {
     private var loading: Bool { loadingMessage != nil }
 
     private var firstApproval: Bool {
+        guard model.session?.id == chat.id, model.worktree?.id == tree.id else { return true }
         if splitTarget != nil {
             return !["authorized_waiting_publication", "pending_git_upload", "git_confirmed"].contains(model.snapshot?.uploadState ?? "")
         }
@@ -402,7 +405,7 @@ struct UploadSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("上传会话").font(.title2.weight(.semibold))
-            Text(model.session?.title ?? "未选择会话").font(.callout).foregroundStyle(.secondary)
+            Text(chat.title).font(.callout).foregroundStyle(.secondary)
             if let target {
                 LabeledContent("Trace 目标", value: target.repositoryURL)
                 LabeledContent("可见性", value: target.visibility)
@@ -420,6 +423,19 @@ struct UploadSheet: View {
                 }
             }
             if chooseActivities && !activities.isEmpty {
+                HStack {
+                    Button(nextAfter == nil && activities.count <= 100 ? "全选" : "全选已加载") {
+                        let remaining = activities.lazy.map(\.id).filter { !selected.contains($0) }
+                        let additions = Array(remaining.prefix(max(0, 100 - selected.count)))
+                        selected.formUnion(additions)
+                    }
+                    .disabled(loading || selected.count >= min(100, activities.count))
+                    Button("清空选择") { selected.removeAll() }.disabled(loading || selected.isEmpty)
+                    if activities.count > 100 || nextAfter != nil {
+                        Text("逐条最多选 100 条。关闭逐条选择可上传全部。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
                 ScrollView {
                     VStack(alignment: .leading, spacing: 7) {
                         ForEach(activities) { activity in
@@ -432,7 +448,7 @@ struct UploadSheet: View {
                                     Text(activity.occurredAt ?? "").foregroundStyle(.secondary).font(.caption)
                                 }
                             }
-                            .disabled(!selected.contains(activity.id) && selected.count >= 100)
+                            .disabled(loading || (!selected.contains(activity.id) && selected.count >= 100))
                         }
                     }.padding(5)
                 }
@@ -444,6 +460,7 @@ struct UploadSheet: View {
             if firstApproval, target != nil {
                 Toggle("同时授权此会话后续新活动上传到同一目标", isOn: $allowFuture)
                     .help("当前 CLI 的首次上传授权同时适用于该会话的后续增量。")
+                    .disabled(loading)
             } else if splitTarget != nil {
                 Text("同步也会处理此会话已有授权范围内的待传增量。")
                     .font(.caption).foregroundStyle(.secondary)
@@ -452,7 +469,18 @@ struct UploadSheet: View {
                 if chooseActivities { Text("已选 \(selected.count) 条").font(.caption).foregroundStyle(.secondary) }
                 Spacer()
                 Button("取消", role: .cancel) { dismiss() }
-                Button(chooseActivities ? "授权并上传所选" : "授权并上传会话") { Task { await upload() } }
+                if firstApproval, target != nil {
+                    Button("仅授权后续活动") { Task { await upload(.futureOnly) } }
+                        .disabled(loading)
+                        .help("为这条会话保存后续上传权限。这次不会发送活动。")
+                } else if target != nil {
+                    Button("同步已授权") { Task { await upload(.approvedOnly) } }
+                        .disabled(loading)
+                        .help("同步已经批准的记录和轮次。")
+                }
+                Button(chooseActivities ? "上传所选" : "上传全部") {
+                    Task { await upload(chooseActivities ? .selected(Array(selected)) : .all) }
+                }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
                     .disabled(loading || target == nil || (chooseActivities && selected.isEmpty) || (firstApproval && !allowFuture))
@@ -473,7 +501,6 @@ struct UploadSheet: View {
     }
 
     private func loadTarget() async {
-        guard let tree = model.worktree, let chat = model.session else { return }
         loadingMessage = "正在核验会话与私有 Trace"
         issue = nil
         defer { loadingMessage = nil }
@@ -491,7 +518,7 @@ struct UploadSheet: View {
     }
 
     private func loadActivities() async {
-        guard let tree = model.worktree, let chat = model.session else { return }
+        guard !loading else { return }
         loadingMessage = "正在读取可选的历史活动"
         issue = nil
         defer { loadingMessage = nil }
@@ -506,23 +533,24 @@ struct UploadSheet: View {
         } catch { issue = error.localizedDescription }
     }
 
-    private func upload() async {
-        guard let tree = model.worktree, let chat = model.session, let target else { return }
-        loadingMessage = "正在处理会话上传"
+    private func upload(_ selection: FormSyUploadSelection) async {
+        guard !loading, let target else { return }
+        loadingMessage = selection.isFutureOnly ? "正在保存后续活动授权" : "正在处理会话上传"
         issue = nil
         defer { loadingMessage = nil }
         do {
             let service = model.settings.service
             let result: FormSyUploadReceipt
-            let selection: FormSyUploadSelection = chooseActivities ? .selected(Array(selected)) : .all
+            let allowNewConsent = selection.isFutureOnly || (!selection.isApprovedOnly && allowFuture)
             if let splitTarget {
                 result = try await service.splitUpload(target: splitTarget, worktree: tree.url, sessionID: chat.id,
-                                                       selection: selection, allowNewConsent: allowFuture)
+                                                       selection: selection, allowNewConsent: allowNewConsent)
             } else {
                 result = try await service.uploadHistory(worktree: tree.url, sessionID: chat.id, selection: selection,
-                                                         allowNewConsent: allowFuture, expectedTarget: target)
+                                                         allowNewConsent: allowNewConsent, expectedTarget: target)
             }
             switch result.status {
+            case "future_authorized": model.notice = "已保存此会话的后续活动授权。等待可上传内容。"
             case "nothing_to_upload": model.notice = "此会话暂无新的可上传内容。"
             case "history_pending":
                 model.notice = result.gitOID.map { "Git 回执 · \($0) · 仍有已授权内容待上传" } ?? "仍有已授权内容待上传。"
@@ -531,7 +559,7 @@ struct UploadSheet: View {
             default:
                 model.notice = result.gitOID.map { "Git 回执 · \($0)" } ?? "上传处理状态 · \(result.status)"
             }
-            model.stage = .git
+            model.stage = selection.isFutureOnly ? .approval : .git
             dismiss()
             await model.refresh(reloadSessions: false)
         } catch { issue = error.localizedDescription }

@@ -94,6 +94,28 @@ struct UploadContextTests {
         #expect(throws: FormSyFailure.self) { try FormSyUploadSelection.selected(["invalid"]).validatedIDs() }
     }
 
+    @Test func futureOnlyApprovalDoesNotProduceHistoryArguments() throws {
+        let future = FormSyUploadSelection.futureOnly
+        #expect(!future.includesAll)
+        #expect(try future.validatedIDs().isEmpty)
+        #expect(throws: FormSyFailure.self) { try future.historyArguments(revision: revision, keyPrefix: "connector") }
+        #expect(throws: FormSyFailure.self) { try FormSyUploadSelection.approvedOnly.historyArguments(revision: revision, keyPrefix: "connector") }
+    }
+
+    @Test func savedConsentEnablesOnlyItsOwnConnectionBeforeAnyGitReceipt() {
+        let worktree = String(repeating: "a", count: 64)
+        let upload: FormSyService.JSON = [
+            "consent": ["revision": UUID().uuidString, "worktree_id": worktree],
+            "consent_scope": ["server_id": server, "project_id": project, "connection_id": connection, "worktree_id": worktree],
+        ]
+        #expect(FormSyService.matchesUploadConsent(upload, serverID: server, projectID: project,
+                                                   connectionID: connection, worktreeID: worktree))
+        #expect(!FormSyService.matchesUploadConsent(upload, serverID: server, projectID: project,
+                                                    connectionID: "other", worktreeID: worktree))
+        #expect(!FormSyService.matchesUploadConsent(upload, serverID: server, projectID: project,
+                                                    connectionID: connection, worktreeID: "other"))
+    }
+
     @Test func pendingHistoryIsBoundedByTheFirstReadingSnapshot() {
         let partial: [String: Any] = ["approved_selection_complete": false, "reading_records_unscanned": 475,
                                      "reading_sealed_through": 900, "stream_oid": String(repeating: "a", count: 40)]

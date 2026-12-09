@@ -96,9 +96,21 @@ struct FormSyUploadTarget: Equatable {
 enum FormSyUploadSelection: Sendable {
     case all
     case selected([String])
+    case futureOnly
+    case approvedOnly
 
     var includesAll: Bool {
         if case .all = self { return true }
+        return false
+    }
+
+    var isFutureOnly: Bool {
+        if case .futureOnly = self { return true }
+        return false
+    }
+
+    var isApprovedOnly: Bool {
+        if case .approvedOnly = self { return true }
         return false
     }
 
@@ -113,6 +125,7 @@ enum FormSyUploadSelection: Sendable {
     }
 
     func historyArguments(revision: String, keyPrefix: String) throws -> [String] {
+        guard !isFutureOnly, !isApprovedOnly else { throw FormSyFailure.message("当前操作无需批准历史活动。") }
         let ids = try validatedIDs()
         let choice = includesAll ? ["--all"] : ["--activity-ids", ids.joined(separator: ",")]
         let key = includesAll ? "\(revision):all" : revision + ids.joined()
@@ -393,8 +406,15 @@ struct FormSyService {
             result.hasCapturedActivities = true
             if result.activities == 0 { result.activities = nil }
         }
-        if !result.gitConfirmed, connectionID == nil, upload["upload_revoked"] as? Bool != true {
-            result.uploadState = "authorized_waiting_publication"
+        if !result.gitConfirmed {
+            if let connectionID, let serverID, let worktreeID,
+               Self.matchesUploadConsent(upload, serverID: serverID, projectID: project,
+                                         connectionID: connectionID, worktreeID: worktreeID) {
+                result.connectionID = connectionID
+                result.uploadState = upload["upload_revoked"] as? Bool == true ? "revoked" : "authorized_waiting_publication"
+            } else if connectionID == nil, upload["upload_revoked"] as? Bool != true {
+                result.uploadState = "authorized_waiting_publication"
+            }
         }
         let all = upload["confirmed_receipts"] as? [JSON] ?? []
         let confirmed = all.filter { item in
@@ -425,6 +445,15 @@ struct FormSyService {
             FormSyReceiptStore.write(proof, worktree: worktree, source: sessionID)
         }
         return true
+    }
+
+    static func matchesUploadConsent(_ upload: JSON, serverID: String, projectID: String,
+                                     connectionID: String, worktreeID: String) -> Bool {
+        guard let scope = upload["consent_scope"] as? JSON, let consent = upload["consent"] as? JSON,
+              let revision = consent["revision"] as? String, UUID(uuidString: revision) != nil,
+              consent["worktree_id"] as? String == worktreeID else { return false }
+        return scope["server_id"] as? String == serverID && scope["project_id"] as? String == projectID
+            && scope["connection_id"] as? String == connectionID && scope["worktree_id"] as? String == worktreeID
     }
 
     func checkServer(_ expected: FormSyGitReceipt) async -> String {
@@ -620,7 +649,7 @@ struct FormSyService {
             throw FormSyFailure.message("当前 FormSy CLI 在全局采集暂停时无法准备上传。已有活动仍保存在本机。")
         }
         let approved = ["authorized_waiting_publication", "pending_git_upload", "git_confirmed"].contains(scope.uploadState)
-        guard approved || (allowNewConsent && scope.uploadState == "awaiting_first_upload") else {
+        guard approved || (!selection.isApprovedOnly && allowNewConsent && scope.uploadState == "awaiting_first_upload") else {
             throw FormSyFailure.message("此会话缺少已授权的 FormSy 上传连接。已有活动仍保存在本机。")
         }
         let target = try await uploadTarget(worktree: worktree, sessionID: sessionID)
@@ -640,6 +669,10 @@ struct FormSyService {
             throw FormSyFailure.message("CLI 返回的上传范围与已选会话不匹配。")
         }
         let historyOnly = prepared["history_only"] as? Bool == true
+        if selection.isFutureOnly {
+            guard !historyOnly else { throw FormSyFailure.message("这条会话使用历史专用连接，暂时无法授权后续活动。") }
+            return FormSyUploadReceipt(status: "future_authorized", gitOID: nil)
+        }
         if selection.includesAll, args.contains("--allow-tool-upload") || args.contains("--allow-material-upload") {
             throw FormSyFailure.message("当前连接配置了工具或材料正文上传。请逐条选择本次活动。")
         }
@@ -665,7 +698,7 @@ struct FormSyService {
             if !approved, prepared["replayed"] as? Bool != true {
                 return FormSyUploadReceipt(status: "nothing_to_upload", gitOID: nil)
             }
-        } else {
+        } else if !selection.isApprovedOnly {
             try await approveHistory(worktree: worktree, sessionID: sessionID, state: state,
                                      revision: revision, selection: selection)
         }
@@ -675,7 +708,8 @@ struct FormSyService {
             let preview: JSON
             do {
                 preview = try Self.document((try await call(uploadArgs, cwd: worktree, timeout: 180)).stdout)
-            } catch FormSyFailure.message(let code) where selection.includesAll && code == "history_selection_empty" {
+            } catch FormSyFailure.message(let code)
+                where (selection.includesAll || selection.isApprovedOnly) && code == "history_selection_empty" {
                 return FormSyUploadReceipt(status: "nothing_to_upload", gitOID: nil)
             }
             guard let oid = (preview["reference"] as? JSON)?["oid"] as? String, Self.gitObjectID(oid) else {
@@ -685,7 +719,7 @@ struct FormSyService {
             uploadArgs += ["--approved-history-oid", oid]
         }
         let receipt = try await syncSession(uploadArgs, worktree: worktree,
-                                            followReading: selection.includesAll && !historyOnly)
+                                            followReading: !historyOnly)
         return Self.uploadReceipt(receipt)
     }
 

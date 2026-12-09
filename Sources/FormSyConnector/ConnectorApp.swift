@@ -38,7 +38,8 @@ struct ConnectorApp: App {
 }
 
 enum ConnectorSheet: Identifiable {
-    case settings, setup, project, upload, rename(CodexSession)
+    case settings, setup, project, rename(CodexSession)
+    case upload(CodexWorktree, CodexSession)
     case projectTrace(FormSyProjectScope, CodexWorktree)
     case codexWorktrees([CodexWorktreeProject])
     case newWorktree(CodexWorktree)
@@ -49,7 +50,7 @@ enum ConnectorSheet: Identifiable {
         case .setup: "setup"
         case .project: "project"
         case .projectTrace(let project, _): "project-trace:\(project.tracePreferenceKey)"
-        case .upload: "upload"
+        case .upload(let worktree, let chat): "upload:\(worktree.id):\(chat.id)"
         case .rename(let session): "rename:\(session.id)"
         case .codexWorktrees: "codex-worktrees"
         case .newWorktree(let tree): "create-worktree:\(tree.id)"
@@ -153,7 +154,7 @@ struct ConnectorView: View {
             case .setup: SetupSheet(model: model)
             case .project: ProjectSheet(model: model)
             case .projectTrace(let project, let tree): ProjectTraceSheet(model: model, project: project, worktree: tree)
-            case .upload: UploadSheet(model: model)
+            case .upload(let worktree, let chat): UploadSheet(model: model, tree: worktree, chat: chat)
             case .rename(let session): RenameSheet(model: model, session: session)
             case .codexWorktrees(let projects):
                 CodexWorktreesSheet(projects: projects) { selected in
@@ -380,6 +381,11 @@ struct ConnectorView: View {
         } catch { model.problem = error.localizedDescription }
     }
 
+    private func presentUpload() {
+        guard let worktree = model.worktree, let chat = model.session else { return }
+        sheet = .upload(worktree, chat)
+    }
+
     private var hero: some View {
         HStack(alignment: .center, spacing: 18) {
             VStack(alignment: .leading, spacing: 10) {
@@ -388,7 +394,7 @@ struct ConnectorView: View {
                 HStack(spacing: 8) {
                     Button { model.openNewChat() } label: { Label("新建 Codex 对话", systemImage: "plus") }
                         .disabled(model.worktree == nil)
-                    Button { sheet = .upload } label: { Label("上传会话…", systemImage: "arrow.up") }
+                    Button(action: presentUpload) { Label("上传会话…", systemImage: "arrow.up") }
                         .disabled(model.session == nil || model.operation != nil)
                 }
                 .controlSize(.large)
@@ -541,15 +547,18 @@ struct ConnectorView: View {
                     }
                 case .approval:
                     facts([("FormSy 账号", info.account ?? info.authState), ("上传状态", info.uploadState), ("会话", model.session?.title ?? "未选择")])
-                    Button("上传会话…") { sheet = .upload }.disabled(!info.sessionBound || info.projectID == nil)
+                    Button("上传会话…", action: presentUpload).disabled(!info.sessionBound || info.projectID == nil)
                 case .git:
                     facts([("连接", info.connectionID ?? "待配置"), ("Git 提交", info.gitOID ?? "等待回执")])
                 case .server:
                     facts([("入库", model.link(.server).label), ("Git 提交", info.gitOID ?? "等待回执")])
                 case .web:
                     facts([("Web 会话", info.formsySessionID ?? "等待入库"), ("核验", model.link(.web).label)])
-                    if let link = model.webSessionURL {
-                        Link("打开全部会话轮次", destination: link)
+                    if let link = model.webSessionURL, let activities = model.webActivitiesURL {
+                        HStack {
+                            Link("打开轮次阅读", destination: link)
+                            Link("打开全部活动", destination: activities)
+                        }
                     }
                 }
             } else {
@@ -676,6 +685,9 @@ struct ConnectorView: View {
             } else if let notice = model.notice {
                 Image(systemName: "checkmark.circle").foregroundStyle(.green)
                 Text(notice).lineLimit(1).help(notice)
+            } else if let pending = model.chatLaunchStatus {
+                Image(systemName: "clock")
+                Text(pending).lineLimit(1).help(pending)
             } else if let date = model.lastRead {
                 Text("检查于 \(date.formatted(date: .omitted, time: .standard))")
             }
