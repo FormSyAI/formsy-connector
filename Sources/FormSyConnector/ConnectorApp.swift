@@ -431,6 +431,11 @@ struct ConnectorView: View {
                         .disabled(model.worktree == nil)
                     Button(action: presentUpload) { Label("上传会话…", systemImage: "arrow.up") }
                         .disabled(model.session == nil || model.operation != nil)
+                    Button { Task { await model.verifySelectedSession() } } label: {
+                        Label("快速校验", systemImage: "checkmark.shield")
+                    }
+                    .help("核对正式站的采集账号、可读轮次和关联提交")
+                    .disabled(model.session == nil || model.operation != nil || model.verifyingSession)
                 }
                 .controlSize(.large)
             }
@@ -600,6 +605,7 @@ struct ConnectorView: View {
                     facts([("入库", model.link(.server).label), ("Git 提交", info.gitOID ?? "等待回执")])
                 case .web:
                     facts([("Web 会话", info.formsySessionID ?? "等待入库"), ("核验", model.link(.web).label)])
+                    sessionVerification(info)
                     if let link = model.webSessionURL, let activities = model.webActivitiesURL {
                         HStack {
                             Link("打开轮次阅读", destination: link)
@@ -615,6 +621,53 @@ struct ConnectorView: View {
         .padding(14)
         .disabled(model.operation != nil)
         .connectorCard()
+    }
+
+    @ViewBuilder private func sessionVerification(_ info: FormSyDiagnostics) -> some View {
+        if model.verifyingSession {
+            ProgressView("正在核对正式站数据…").controlSize(.small)
+        } else if case .report(let report) = model.sessionVerification {
+            let count = report.exactReadableCount ? "\(report.readableTurns)" : "至少 \(report.readableTurns)"
+            let links = report.exactLinkedCount ? "\(report.linkedCommits)" : "至少 \(report.linkedCommits)"
+            let collectorStatus: String = switch report.collectorStatus {
+            case .matched: "与本机登录一致"
+            case .missing: "未记录采集账号"
+            case .mismatch: "与本机登录不同"
+            case .unavailable: "暂不能比对身份"
+            }
+            let collector = report.collectorLogin.map { "@\($0) · \(collectorStatus)" } ?? collectorStatus
+            let missingLinks = report.comparedCommits.map {
+                $0 > 0 ? "\(report.missingLinks.count) 条 · 已核对 \($0) 条" : "暂无本机提交可对照"
+            } ?? (report.comparisonLimited ? "提交超出单次校验上限" : "未核对")
+            facts([("采集账号", collector), ("可读轮次", "\(count) / \(report.indexedTurns) 轮"),
+                   ("关联代码提交", "\(links) 条"), ("正式站未关联", missingLinks),
+                   ("提交缺少采集账号", report.comparedCommits.map { $0 > 0 ? "\(report.missingCommitCollectors.count) 条" : "未核对" } ?? "未核对")])
+            if !report.missingLinks.isEmpty || !report.missingCommitCollectors.isEmpty {
+                DisclosureGroup("查看待补记录") {
+                    if !report.missingLinks.isEmpty {
+                        Text("缺少关联 · " + report.missingLinks.map { String($0.prefix(12)) }.joined(separator: "、"))
+                    }
+                    if !report.missingCommitCollectors.isEmpty {
+                        Text("缺少采集账号 · " + report.missingCommitCollectors.map { String($0.prefix(12)) }.joined(separator: "、"))
+                    }
+                }
+                .font(.caption)
+                .textSelection(.enabled)
+            }
+        } else if let result = model.sessionVerification {
+            let text: String = switch result {
+            case .pending: "当前批次仍在入库，稍后可再次校验。"
+            case .unsupported: "当前服务版本尚未提供会话校验回执。"
+            case .comparisonLimit: "本机关联提交超出单次校验上限，暂时无法逐条核对。"
+            case .authenticationRequired: "FormSy 登录已失效，请重新登录后校验。"
+            case .unavailable: "暂时无法读取会话校验回执，请检查 CLI、登录状态或网络。"
+            case .mismatch: "回执与当前会话或上传批次不匹配，请刷新后重试。"
+            case .report: ""
+            }
+            Text(text).font(.caption).foregroundStyle(.secondary)
+        } else if model.session != nil, info.gitReceipt == nil {
+            Text("取得当前会话的提交回执后可快速校验。").font(.caption).foregroundStyle(.secondary)
+        }
     }
 
     @ViewBuilder private var captureNextStep: some View {

@@ -222,6 +222,10 @@ final class ConnectorModel {
     var lastRead: Date?
     var checkingLinks = false
     private(set) var recoveringCapture = false
+    private(set) var verifyingSession = false
+    private var sessionVerificationReceipt: FormSyGitReceipt?
+    private var sessionVerificationAccount: FormSyAccount?
+    private var sessionVerificationResult: FormSySessionVerificationResult?
     var updateStatus = DailyUpdates.status
     var updateResult = ConnectorSettings.defaults.string(forKey: "lastDailyResult")
     var componentUpdateAvailable = false
@@ -865,6 +869,27 @@ final class ConnectorModel {
 
     var webSessionURL: URL? { webSessionURL(view: "reading") }
     var webActivitiesURL: URL? { webSessionURL(view: "activities") }
+
+    var sessionVerification: FormSySessionVerificationResult? {
+        guard snapshot?.gitReceipt == sessionVerificationReceipt, account == sessionVerificationAccount else { return nil }
+        return sessionVerificationResult
+    }
+
+    func verifySelectedSession() async {
+        stage = .web
+        guard !verifyingSession, let receipt = snapshot?.gitReceipt, let session, let worktree else { return }
+        verifyingSession = true
+        defer { verifyingSession = false }
+        let revision = selectionRevision
+        let currentSettings = settings
+        let currentAccount = account
+        let result = await currentSettings.service.verifySession(receipt, source: session.id, worktree: worktree.url)
+        guard selectionRevision == revision, settings == currentSettings, account == currentAccount,
+              snapshot?.gitReceipt == receipt, !Task.isCancelled else { return }
+        sessionVerificationReceipt = receipt
+        sessionVerificationAccount = currentAccount
+        sessionVerificationResult = result
+    }
 
     private func webSessionURL(view: String) -> URL? {
         guard let snapshot, snapshot.serverIngested == "ingested", let projectID = snapshot.projectID,
