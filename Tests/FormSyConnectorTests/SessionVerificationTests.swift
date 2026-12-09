@@ -35,7 +35,44 @@ struct SessionVerificationTests {
         #expect(report.comparedCommits == 3)
         #expect(report.missingLinks == [code])
         #expect(report.missingCommitCollectors == [sha256Code])
+        #expect(report.projectCommits == nil)
+        #expect(!report.projectCheckUnavailable)
+        #expect(report.hasSessionGaps)
+        #expect(!report.sessionFullyChecked)
         #expect(FormSySessionVerificationResult(response, expected: anchor) == .report(report))
+    }
+
+    @Test func projectChecksCountAffectedCommitsOnceAndKeepPartialScope() throws {
+        let report = try #require(FormSySessionVerification(withProjectFields([
+            "project_commits": ["checked": 10, "has_more": true, "gaps": [
+                ["oid": code, "missing": ["collector", "association"]],
+                ["oid": sha256Code, "missing": ["branch", "diff", "association_pending"]],
+                ["oid": String(repeating: "5", count: 40), "missing": ["association_pending"]],
+            ]],
+        ])))
+        let project = try #require(report.projectCommits)
+        #expect(project.checked == 10)
+        #expect(project.hasMore)
+        #expect(project.missingCount == 2)
+        #expect(project.pendingCount == 2)
+        #expect(project.gaps[0].missing == [.collector, .association])
+    }
+
+    @Test func failedProjectReadPreservesSessionVerification() throws {
+        let report = try #require(FormSySessionVerification(withProjectFields(["project_commit_status": "unavailable"])))
+        #expect(report.projectCommits == nil)
+        #expect(report.projectCheckUnavailable)
+        #expect(report.readableTurns == 2)
+    }
+
+    private func withProjectFields(_ fields: FormSyService.JSON) throws -> FormSyService.JSON {
+        var envelope = response
+        var receipt = try #require(envelope["receipt"] as? FormSyService.JSON)
+        var projection = try #require(receipt["projection"] as? FormSyService.JSON)
+        projection.merge(fields) { _, new in new }
+        receipt["projection"] = projection
+        envelope["receipt"] = receipt
+        return envelope
     }
 
     @Test func discardsProjectionForDifferentScopeOrPendingIngest() {

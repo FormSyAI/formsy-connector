@@ -881,6 +881,18 @@ final class ConnectorModel {
         return settings.web.isEmpty || ConnectorSettings.origin(settings.web) == origin
     }
 
+    var webCommitsURL: URL? {
+        guard hasSameOriginVerification, let receipt = snapshot?.gitReceipt,
+              let origin = ConnectorSettings.origin(receipt.origin) else { return nil }
+        return origin.appendingPathComponent("projects").appendingPathComponent(receipt.projectID)
+            .appendingPathComponent("commits")
+    }
+
+    func webCommitURL(_ oid: String) -> URL? {
+        guard FormSyService.gitObjectID(oid) || FormSyService.worktreeIdentity(oid) else { return nil }
+        return webCommitsURL?.appendingPathComponent(oid)
+    }
+
     func verifySelectedSession() async {
         stage = .web
         guard !verifyingSession, let receipt = snapshot?.gitReceipt, let session, let worktree else { return }
@@ -994,8 +1006,20 @@ final class ConnectorModel {
             guard data.serverIngested == "ingested" else {
                 return .init(label: "等待入库", detail: "Server 确认后自动检查 Web 会话", tone: .neutral)
             }
-            if hasSameOriginVerification {
-                return .init(label: "数据已核验", detail: "已匹配当前会话和上传批次的正式站回执", tone: .good)
+            if hasSameOriginVerification, case .report(let report) = sessionVerification {
+                if let project = report.projectCommits, project.missingCount > 0 {
+                    return .init(label: "正式站有缺项", detail: "已核对项目提交首页 \(project.checked) 条，其中 \(project.missingCount) 条有缺项", tone: .warning)
+                }
+                if report.hasSessionGaps {
+                    return .init(label: "正式站有缺项", detail: "当前会话的采集账号、可读轮次或关联提交有缺项", tone: .warning)
+                }
+                if let project = report.projectCommits, project.pendingCount > 0 {
+                    return .init(label: "关联待确认", detail: "已核对项目提交首页，仍有 \(project.pendingCount) 条关联待确认", tone: .warning)
+                }
+                if report.sessionFullyChecked, let project = report.projectCommits, project.checked > 0, !project.hasMore {
+                    return .init(label: "正式站核验通过", detail: "已核验当前会话和项目的 \(project.checked) 条提交", tone: .good)
+                }
+                return .init(label: "已核对部分数据", detail: "查看快速校验结果和已核对范围", tone: .neutral)
             }
             if webVerified { return .init(label: "已核验", detail: "已核验本次提交的 Web 会话", tone: .good) }
             switch data.webState {

@@ -469,7 +469,7 @@ struct ConnectorView: View {
         return HStack(spacing: 12) {
             Image(systemName: "waveform.path").font(.headline).foregroundStyle(Color.accentColor).frame(width: 36)
             VStack(alignment: .leading, spacing: 3) {
-                Text("全局自动采集").font(.headline)
+                Text("本机自动采集").font(.headline)
                 Text(status.detail).font(.caption).foregroundStyle(.secondary)
                 if model.session != nil, data?.sessionBound == true {
                     if let count = data?.activities {
@@ -654,6 +654,7 @@ struct ConnectorView: View {
                 .font(.caption)
                 .textSelection(.enabled)
             }
+            projectCommitVerification(report)
         } else if let result = model.sessionVerification {
             let text: String = switch result {
             case .pending: "当前批次仍在入库，稍后可再次校验。"
@@ -667,6 +668,48 @@ struct ConnectorView: View {
             Text(text).font(.caption).foregroundStyle(.secondary)
         } else if model.session != nil, info.gitReceipt == nil {
             Text("取得当前会话的提交回执后可快速校验。").font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder private func projectCommitVerification(_ report: FormSySessionVerification) -> some View {
+        Divider()
+        Text("正式站项目提交").font(.subheadline.weight(.semibold))
+        if model.webCommitsURL == nil {
+            Text("校验回执与当前 Web 地址不匹配。").font(.caption).foregroundStyle(.secondary)
+        } else if let project = report.projectCommits {
+            if project.checked == 0 {
+                Text("项目暂无提交可核对。").font(.caption).foregroundStyle(.secondary)
+            } else {
+                let scope = project.hasMore ? "列表首页 \(project.checked) 条 · 还有提交未核对" : "\(project.checked) 条"
+                facts([("已核对", scope), ("有缺项", "\(project.missingCount) 条")] +
+                      (project.pendingCount > 0 ? [("关联待确认", "\(project.pendingCount) 条")] : []))
+            }
+            if !project.gaps.isEmpty {
+                DisclosureGroup("查看缺项与待确认记录") {
+                    ForEach(project.gaps) { gap in
+                        let title = String(gap.oid.prefix(12))
+                        HStack(alignment: .firstTextBaseline) {
+                            if let url = model.webCommitURL(gap.oid) {
+                                Link(title, destination: url)
+                            } else {
+                                Text(title)
+                            }
+                            Spacer()
+                            Text(gap.missing.map(\.label).joined(separator: " · "))
+                                .multilineTextAlignment(.trailing)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .font(.caption)
+            }
+            if project.hasMore, let url = model.webCommitsURL {
+                Link("在 Web 查看全部代码提交", destination: url).font(.caption)
+            }
+        } else {
+            Text(report.projectCheckUnavailable ? "项目提交暂时无法核对，可稍后重试。" : "当前版本未返回项目提交核验结果。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
     }
 
