@@ -886,11 +886,11 @@ final class ConnectorModel {
         guard !verifyingSession, let receipt = snapshot?.gitReceipt, let session, let worktree else { return }
         verifyingSession = true
         defer { verifyingSession = false }
-        let revision = selectionRevision
         let currentSettings = settings
         let currentAccount = account
         let result = await currentSettings.service.verifySession(receipt, source: session.id, worktree: worktree.url)
-        guard selectionRevision == revision, settings == currentSettings, account == currentAccount,
+        guard self.worktree?.url == worktree.url, self.session?.id == session.id,
+              settings == currentSettings, account == currentAccount,
               snapshot?.gitReceipt == receipt, !Task.isCancelled else { return }
         sessionVerificationReceipt = receipt
         sessionVerificationAccount = currentAccount
