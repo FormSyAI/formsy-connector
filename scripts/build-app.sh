@@ -17,7 +17,8 @@ install -m 0755 -- "$binary" "$app/Contents/MacOS/FormSyConnector"
 install -m 0644 -- Packaging/Info.plist "$app/Contents/Info.plist"
 install -m 0644 -- Packaging/FormSyConnector.icns "$app/Contents/Resources/FormSyConnector.icns"
 install -m 0644 -- Packaging/com.formsy.connector.updates.plist "$app/Contents/Library/LaunchAgents/com.formsy.connector.updates.plist"
-plutil -lint "$app/Contents/Info.plist" "$app/Contents/Library/LaunchAgents/com.formsy.connector.updates.plist"
+install -m 0644 -- Packaging/com.formsy.connector.trace-sync.plist "$app/Contents/Library/LaunchAgents/com.formsy.connector.trace-sync.plist"
+plutil -lint "$app/Contents/Info.plist" "$app/Contents/Library/LaunchAgents/"*.plist
 codesign --force --sign "${FORMSY_CONNECTOR_SIGNING_IDENTITY:--}" "$app"
 codesign --verify --strict "$app"
 

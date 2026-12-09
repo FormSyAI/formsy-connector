@@ -10,6 +10,7 @@ struct FormSyDiagnostics {
     var account: String?
     var captureEnabled: Bool?
     var workerState = "not_checked"
+    var captureHeartbeatAt: Date?
     var sessionBound = false
     var sessionBindingState = "not_checked"
     var sessionBindingProblem: String?
@@ -192,7 +193,7 @@ struct FormSyService {
         return [:]
     }
 
-    private static var captureConfig: URL {
+    static var captureConfig: URL {
         let current = ProcessInfo.processInfo.environment
         if let path = environment["FORMSY_CAPTURE_CONFIG"] ?? current["FORMSY_CAPTURE_CONFIG"], path.hasPrefix("/") {
             return URL(fileURLWithPath: path)
@@ -282,6 +283,7 @@ struct FormSyService {
         var result = verified
         result.captureEnabled = nil
         result.workerState = "not_checked"
+        result.captureHeartbeatAt = nil
         result.sessionBound = false
         result.sessionBindingState = "not_checked"
         result.sessionBindingProblem = nil
@@ -356,6 +358,9 @@ struct FormSyService {
         if let sessionID, let row = sessionRow {
             result.sessionBindingState = row["binding_status"] as? String ?? "not_checked"
             result.sessionBound = result.sessionBindingState == "bound"
+            if result.sessionBound, result.captureEnabled == true, result.workerState == "running" {
+                result.captureHeartbeatAt = capture.fallback["heartbeat_at"] as? Date
+            }
             result.activities = (row["collection"] as? JSON)?["activities"] as? Int
                 ?? ((captureInfo["sessions"] as? [String: JSON])?[sessionID])?["activities"] as? Int
             result.hasCapturedActivities = (result.activities ?? 0) > 0 || row["has_captured_activities"] as? Bool == true
@@ -723,12 +728,15 @@ struct FormSyService {
         return Self.uploadReceipt(receipt)
     }
 
-    func syncSession(_ args: [String], worktree: URL, followReading: Bool) async throws -> JSON {
+    func syncSession(_ args: [String], worktree: URL, followReading: Bool,
+                     authorizePublication: () throws -> Void = {}) async throws -> JSON {
         let deadline = ProcessInfo.processInfo.systemUptime + 900
+        try authorizePublication()
         let receipt = try Self.document((try await call(args, cwd: worktree, timeout: 540)).stdout)
         guard followReading else { return receipt }
         return try await Self.finishReading(from: receipt, until: deadline) { timeout in
-            try Self.document((try await call(args, cwd: worktree, timeout: timeout)).stdout)
+            try authorizePublication()
+            return try Self.document((try await call(args, cwd: worktree, timeout: timeout)).stdout)
         }
     }
 
@@ -828,11 +836,10 @@ struct FormSyService {
               let worker = try? Self.document(snapshot), worker["schema_version"] as? Int == 1,
               let pid = worker["pid"] as? Int32, pid > 1,
               let stamp = worker["updated_at"] as? String else { return result }
-        let format = ISO8601DateFormatter()
-        format.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         if enabled, worker["worker_phase"] as? String == "cycle_complete",
-           let updated = format.date(from: stamp), (0...120).contains(Date().timeIntervalSince(updated)), kill(pid, 0) == 0 {
+           let updated = Self.recentCaptureHeartbeat(stamp), kill(pid, 0) == 0 {
             result["worker"] = "running"
+            result["heartbeat_at"] = updated
         }
         guard let sessionID, let state = try? Self.statePath(sessionID) else { return result }
         let scope = await observation(cli, ["history-candidates", "--state", state, "--source-session", sessionID,
@@ -842,6 +849,13 @@ struct FormSyService {
             result["session_diagnostics"] = [sessionID: row]
         }
         return result
+    }
+
+    static func recentCaptureHeartbeat(_ stamp: String, now: Date = .now) -> Date? {
+        let format = ISO8601DateFormatter()
+        format.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        guard let date = format.date(from: stamp), (0...120).contains(now.timeIntervalSince(date)) else { return nil }
+        return date
     }
 
     static func boundHistorySnapshot(_ history: JSON, worker: JSON?, source: String, worktree: URL) -> JSON? {
@@ -943,7 +957,7 @@ struct FormSyService {
         }
     }
 
-    private static func worktreeIdentity(_ value: String) -> Bool {
+    static func worktreeIdentity(_ value: String) -> Bool {
         value.range(of: #"^[a-f0-9]{64}\z"#, options: .regularExpression) != nil
     }
 

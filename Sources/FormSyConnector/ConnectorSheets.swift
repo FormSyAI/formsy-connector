@@ -80,6 +80,7 @@ struct SettingsSheet: View {
                         .disabled(settingCaptureServer)
                 }
                 LabeledContent("每日自动更新", value: updateStatus)
+                LabeledContent("已授权私有 Trace 增量同步", value: PrivateTraceSync.status)
                 if let previous = ConnectorSettings.defaults.object(forKey: "lastDailyUpdate") as? Date {
                     LabeledContent("上次自动检查", value: previous.formatted(date: .abbreviated, time: .shortened))
                 }
@@ -89,7 +90,7 @@ struct SettingsSheet: View {
             if let latest = model.updateResult { Text(latest).font(.caption).foregroundStyle(.secondary).textSelection(.enabled) }
             if let error { Text(error).font(.callout).foregroundStyle(.red) }
             HStack {
-                if DailyUpdates.agent.status == .requiresApproval {
+                if DailyUpdates.agent.status == .requiresApproval || PrivateTraceSync.agent.status == .requiresApproval {
                     Button("打开后台运行设置") { SMAppService.openSystemSettingsLoginItems() }
                 }
                 if DailyUpdates.agent.status == .enabled || DailyUpdates.agent.status == .requiresApproval {

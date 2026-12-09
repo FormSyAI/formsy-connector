@@ -29,6 +29,7 @@ open "$HOME/Applications/FormSy Connector.app"
 - 左下角显示当前 FormSy Server 核验过的账号。检测到组件或 Connector 应用有新版本时，账号上方才出现相应的下载更新按钮。
 - 「设置与每日更新」通过 macOS 后台项目注册每天 08:00 自动检查并更新本机 CLI 与 SOP。没有选中工作树时，也可开启每日更新。系统要求批准后台运行时，应用会显示对应状态。
 - 全局采集设置适用于本机。代码和 Trace 分开存放时，在连接链路的项目节点核验并保存私有 Trace 连接 ID。该项目的工作树共享这条连接，每次上传都会核验当前会话、工作树和目标。上传默认包含当前会话的全部可传活动，也可改为手选。首次上传时，CLI 会要求确认该会话后续活动的授权范围。
+- 已有上传授权的会话会自动同步增量到原私有 Trace。Connector 每分钟检查正在追踪的工作树，窗口打开时可以同步。批准 macOS 后台运行后，关闭应用也能继续同步。全局采集暂停时，自动同步也暂停。
 
 应用更新读取本仓库的稳定 GitHub Release。发布包使用 `FormSy-Connector-macOS-arm64.zip`、`FormSy-Connector-macOS-x86_64.zip` 或 `FormSy-Connector-macOS-universal.zip`，归档顶层为 `FormSy Connector.app`。同时发布同名 `.zip.sha256` 可让 GitHub API 限流时仍能校验下载。应用在替换前检查归档摘要、包身份、版本和签名，启动失败时恢复之前的应用包。
 

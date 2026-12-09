@@ -108,12 +108,35 @@ extension FormSyService {
 
     func splitUpload(target: FormSySplitTarget, worktree: URL, sessionID: String, selection: FormSyUploadSelection,
                      allowNewConsent: Bool) async throws -> FormSyUploadReceipt {
+        try await splitUpload(target: target, worktree: worktree, sessionID: sessionID, selection: selection,
+                              allowNewConsent: allowNewConsent, savedGrant: nil, authorizePublication: {})
+    }
+
+    func syncAuthorizedPrivateTrace(worktree: URL, source: String, configuredConnections: [String: String],
+                                    mayPublish: (PrivateTraceGrant) -> Bool) async throws -> FormSyUploadReceipt? {
+        let state = try Self.statePath(source)
+        let status = try await splitLocalDocument(["upload-status", "--state", state, "--source-session", source,
+                                                  "--capture-repo", worktree.path], cwd: worktree)
+        guard let grant = PrivateTraceGrant(status, source: source, configuredConnections: configuredConnections),
+              mayPublish(grant) else { return nil }
+        let target = try await splitUploadTarget(worktree: worktree, sessionID: source, connectionID: grant.connection)
+        return try await splitUpload(target: target, worktree: worktree, sessionID: source, selection: .approvedOnly,
+                                     allowNewConsent: false, savedGrant: grant) {
+            guard mayPublish(grant) else { throw CancellationError() }
+        }
+    }
+
+    private func splitUpload(target: FormSySplitTarget, worktree: URL, sessionID: String, selection: FormSyUploadSelection,
+                             allowNewConsent: Bool, savedGrant: PrivateTraceGrant?,
+                             authorizePublication: () throws -> Void) async throws -> FormSyUploadReceipt {
         let ids = try selection.validatedIDs()
         guard target.source == sessionID, let worktreeID = target.worktreeID else {
             throw FormSyFailure.message("已确认的上传目标不属于这条会话。")
         }
-        let current = try await splitUploadTarget(worktree: worktree, sessionID: sessionID, connectionID: target.connection)
-        guard current == target else { throw FormSyFailure.message("已确认的 Trace 目标发生变化，请重新选择。") }
+        if savedGrant == nil {
+            let current = try await splitUploadTarget(worktree: worktree, sessionID: sessionID, connectionID: target.connection)
+            guard current == target else { throw FormSyFailure.message("已确认的 Trace 目标发生变化，请重新选择。") }
+        }
         let state = try Self.statePath(sessionID)
         guard let helper = Self.cli, let git = CommandRunner.locate("git") else {
             throw FormSyFailure.message("需要可用的 FormSy CLI 和 Git 才能发布会话。")
@@ -129,6 +152,15 @@ extension FormSyService {
         let sourceArgs = ["--state", state, "--source-session", sessionID]
         let readArgs = sourceArgs + ["--capture-repo", worktree.path]
         let status = try await splitLocalDocument(["upload-status"] + readArgs, cwd: worktree)
+        if let savedGrant {
+            guard target.instance == savedGrant.project.serverID, target.project == savedGrant.project.projectID,
+                  target.connection == savedGrant.connection, worktreeID == savedGrant.worktreeID,
+                  PrivateTraceGrant(status, source: sessionID,
+                                    configuredConnections: [savedGrant.project.tracePreferenceKey: target.connection]) == savedGrant else {
+                throw FormSyFailure.message("原有私有 Trace 授权已变更。")
+            }
+        }
+        try authorizePublication()
         guard status["upload_revoked"] as? Bool == false, status["requires_reauthorization"] as? Int == 0 else {
             throw FormSyFailure.message("这条会话的上传授权已撤销或需要重新授权。")
         }
@@ -195,6 +227,7 @@ extension FormSyService {
 
         let syncArgs = ["sync"] + transport + ["--consent-revision", consent]
         if pending > 0 {
+            try authorizePublication()
             let retry = try await splitDocument(syncArgs + ["--frozen-only"], cwd: worktree, timeout: 540)
             guard retry["status"] as? String == "frozen_refs_confirmed" || retry["git_uploaded"] as? Bool == true else {
                 throw FormSyFailure.message("原有 Git 发布尚未确认。")
@@ -207,7 +240,8 @@ extension FormSyService {
 
         let receipt: JSON
         do {
-            receipt = try await syncSession(syncArgs, worktree: worktree, followReading: true)
+            receipt = try await syncSession(syncArgs, worktree: worktree, followReading: true,
+                                            authorizePublication: authorizePublication)
         } catch is CancellationError {
             throw CancellationError()
         } catch FormSyFailure.message("native_publication_actor_changed") {
@@ -257,17 +291,21 @@ extension FormSyService {
 
     static func uploadTaskArguments(_ context: JSON, source: String, worktree: URL,
                                     repositoryIdentity: String, worktreeID: String) throws -> [String] {
+        let target = context["target"] as? JSON ?? context
         guard context["source_session_id"] as? String == source,
-              context["repository_identity"] as? String == repositoryIdentity,
-              context["worktree_id"] as? String == worktreeID,
-              let path = context["repository"] as? String, path.hasPrefix("/"),
+              target["repository_identity"] as? String == repositoryIdentity,
+              target["worktree_id"] as? String == worktreeID,
+              let path = target["repository"] as? String, path.hasPrefix("/"),
               URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path == worktree.path,
-              let scopeRevision = context["scope_context_revision"] as? Int, scopeRevision >= 0 else {
+              let scopeRevision = target["scope_context_revision"] as? Int, scopeRevision >= 0,
+              let activeScopeRevision = context["scope_context_revision"] as? Int, activeScopeRevision >= 0 else {
             throw FormSyFailure.message("任务上下文与当前会话或工作树不匹配。请在 Codex 打开所选工作树后重试。")
         }
-        if scopeRevision == 0, context["active_task_id"] is NSNull { return [] }
+        let requiredRevision = max(scopeRevision, activeScopeRevision)
+        if requiredRevision == 0, context["active_task_id"] is NSNull { return [] }
         let active = context["active_task_id"] is NSNull ? "none" : context["active_task_id"] as? String
-        guard scopeRevision > 0, let revision = context["context_revision"] as? Int, revision >= scopeRevision,
+        // Upload selects a repository scope, while the CAS follows the whole session.
+        guard let revision = context["context_revision"] as? Int, revision >= requiredRevision,
               let active, active == "none" || UUID(uuidString: active) != nil else {
             throw FormSyFailure.message("无法核验当前任务上下文。请刷新后重试。")
         }

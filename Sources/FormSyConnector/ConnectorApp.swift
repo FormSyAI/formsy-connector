@@ -7,6 +7,13 @@ typealias ConnectorState<Value> = SwiftUI.State<Value>
 @main
 enum ConnectorEntry {
     @MainActor static func main() {
+        if CommandLine.arguments.contains("--scheduled-trace-sync") {
+            Task {
+                await PrivateTraceSync.run()
+                exit(EXIT_SUCCESS)
+            }
+            dispatchMain()
+        }
         if CommandLine.arguments.contains("--scheduled-update") {
             Task {
                 await DailyUpdates.scheduled()
@@ -76,6 +83,33 @@ extension LinkTone {
         case .good: scheme == .dark ? .mint : Color(red: 0.07, green: 0.51, blue: 0.36)
         case .warning: scheme == .dark ? .orange : Color(red: 0.61, green: 0.35, blue: 0.04)
         case .neutral: .secondary
+        }
+    }
+}
+
+extension LinkStatus {
+    static func localCapture(_ data: FormSyDiagnostics?, recovering: Bool) -> LinkStatus {
+        if data?.captureEnabled == false {
+            if data?.workerState == "not_configured" {
+                return .init(label: "采集待设置", detail: "开启全局采集后可记录本机 Codex 会话。", tone: .neutral)
+            }
+            return .init(label: "采集已暂停", detail: "已采集的活动保留在本机。", tone: .neutral)
+        }
+        if recovering {
+            return .init(label: "正在恢复监听", detail: "正在等待本机监听发出新的采集心跳。", tone: .neutral)
+        }
+        guard let data else {
+            return .init(label: "正在检查采集", detail: "正在读取本机监听状态。", tone: .neutral)
+        }
+        switch data.workerState {
+        case "running" where data.captureEnabled == true:
+            return .init(label: "采集正常", detail: "本机监听正在运行。上传和入库状态见连接链路。", tone: .good)
+        case "not_running", "interrupted", "stopped":
+            return .init(label: "监听已断开", detail: "Connector 会自动重试，也可点「重新连接」立即检查。", tone: .warning)
+        case "config_pending":
+            return .init(label: "正在更新采集设置", detail: "正在等待本机监听应用最新设置。", tone: .neutral)
+        default:
+            return .init(label: "采集待核验", detail: "Connector 会继续检查本机监听状态。", tone: .neutral)
         }
     }
 }
@@ -183,6 +217,7 @@ struct ConnectorView: View {
         }
         .task(id: model.settings.server) { await model.refreshAccount() }
         .task { await model.checkUpdates() }
+        .task { await PrivateTraceSync.runWhileOpen() }
         .task {
             while !Task.isCancelled {
                 await model.recoverCaptureAutomatically()
@@ -424,22 +459,33 @@ struct ConnectorView: View {
     }
 
     private var captureBar: some View {
-        HStack(spacing: 12) {
+        let data = model.snapshot
+        let status = LinkStatus.localCapture(data, recovering: model.recoveringCapture)
+        return HStack(spacing: 12) {
             Image(systemName: "waveform.path").font(.headline).foregroundStyle(Color.accentColor).frame(width: 36)
             VStack(alignment: .leading, spacing: 3) {
                 Text("全局自动采集").font(.headline)
-                Text("统一采集本机 Codex 会话。暂停后，原有活动保留在本机。").font(.caption).foregroundStyle(.secondary)
+                Text(status.detail).font(.caption).foregroundStyle(.secondary)
+                if model.session != nil, data?.sessionBound == true {
+                    if let count = data?.activities {
+                        Text("当前会话已在本机采集 \(count) 条活动").font(.caption).foregroundStyle(.secondary)
+                    }
+                    if let heartbeat = data?.captureHeartbeatAt {
+                        Text("最近监听心跳 \(heartbeat.formatted(date: .omitted, time: .standard))")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
             }
             Spacer()
-            if let enabled = model.snapshot?.captureEnabled {
-                Text(enabled ? "已开启" : "已暂停").font(.caption).foregroundStyle(.secondary)
+            LinkBadge(status: status)
+            if let enabled = data?.captureEnabled {
                 Toggle("全局自动采集", isOn: Binding(get: { enabled }, set: { value in Task { await model.setCapture(value) } }))
                     .labelsHidden()
                     .toggleStyle(.switch)
                     .disabled(model.operation != nil)
             } else {
-                Button(model.snapshot == nil ? "待检查" : "设置采集…") { sheet = .setup }
-                    .disabled(model.operation != nil || model.snapshot == nil)
+                Button("设置采集…") { sheet = .setup }
+                    .disabled(model.operation != nil || data == nil)
             }
         }
         .padding(14)
