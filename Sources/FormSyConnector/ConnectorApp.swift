@@ -9,7 +9,7 @@ enum ConnectorEntry {
     @MainActor static func main() {
         if CommandLine.arguments.contains("--scheduled-trace-sync") {
             Task {
-                await PrivateTraceSync.run()
+                await PrivateTraceSync.runScheduled()
                 exit(EXIT_SUCCESS)
             }
             dispatchMain()

@@ -608,7 +608,7 @@ final class ConnectorModel {
             showDiagnostics(diagnostics)
         }
         if let receipt = diagnostics.gitReceipt, diagnostics.serverIngested == "ingested",
-           webCheckedAt == nil,
+           webCheckedAt == nil, !hasSameOriginVerification,
            let origin = ConnectorSettings.origin(currentSettings.web.isEmpty ? receipt.origin : currentSettings.web) {
             checkingLinks = true
             diagnostics.webState = await service.checkWeb(origin: origin, receipt: receipt)
@@ -875,6 +875,12 @@ final class ConnectorModel {
         return sessionVerificationResult
     }
 
+    private var hasSameOriginVerification: Bool {
+        guard case .report = sessionVerification, let receipt = snapshot?.gitReceipt,
+              let origin = ConnectorSettings.origin(receipt.origin) else { return false }
+        return settings.web.isEmpty || ConnectorSettings.origin(settings.web) == origin
+    }
+
     func verifySelectedSession() async {
         stage = .web
         guard !verifyingSession, let receipt = snapshot?.gitReceipt, let session, let worktree else { return }
@@ -987,6 +993,9 @@ final class ConnectorModel {
         case .web:
             guard data.serverIngested == "ingested" else {
                 return .init(label: "等待入库", detail: "Server 确认后自动检查 Web 会话", tone: .neutral)
+            }
+            if hasSameOriginVerification {
+                return .init(label: "数据已核验", detail: "已匹配当前会话和上传批次的正式站回执", tone: .good)
             }
             if webVerified { return .init(label: "已核验", detail: "已核验本次提交的 Web 会话", tone: .good) }
             switch data.webState {
