@@ -813,8 +813,7 @@ struct FormSyService {
 
     private func probeAuth(_ cli: URL) async -> (status: String, document: JSON) {
         do {
-            let output = try await CommandRunner.run(cli, ["auth", "status", "--json"] + targetFlags,
-                                                     environment: Self.environment, timeout: 17)
+            let output = try await Self.runCLI(cli, ["auth", "status", "--json"] + targetFlags, timeout: 17)
             if output.status == 0 { return ("verified", try Self.document(output.stdout)) }
             let message = String(decoding: output.stderr, as: UTF8.self).lowercased()
             if message.contains("not logged in") || message.contains("unauthenticated") || message.contains("not configured") {
@@ -825,7 +824,7 @@ struct FormSyService {
     }
 
     private func observation(_ cli: URL, _ args: [String], cwd: URL? = nil, timeout: TimeInterval = 19) async -> JSON {
-        guard let output = try? await CommandRunner.run(cli, args, cwd: cwd, environment: Self.environment, timeout: timeout),
+        guard let output = try? await Self.runCLI(cli, args, cwd: cwd, timeout: timeout),
               output.status == 0, let row = try? Self.document(output.stdout) else { return [:] }
         return row
     }
@@ -885,7 +884,33 @@ struct FormSyService {
 
     func call(_ arguments: [String], cwd: URL? = nil, timeout: TimeInterval = 40) async throws -> CommandOutput {
         guard let cli = Self.cli else { throw FormSyFailure.message("请先安装 FormSy CLI。") }
-        return try await Self.runChecked(cli, arguments, cwd: cwd, environment: Self.environment, timeout: timeout)
+        let output = try await Self.runCLI(cli, arguments, cwd: cwd, timeout: timeout)
+        return try Self.checked(output, tool: cli)
+    }
+
+    private static func runCLI(_ cli: URL, _ arguments: [String], cwd: URL? = nil, timeout: TimeInterval) async throws -> CommandOutput {
+        // Give a started CLI credential rotation its 20-second commit budget after SIGTERM.
+        try await CommandRunner.run(cli, arguments, cwd: cwd, environment: Self.environment, timeout: timeout,
+                                    terminationGrace: canRefreshLogin(arguments) ? 22 : 1)
+    }
+
+    static func canRefreshLogin(_ arguments: [String]) -> Bool {
+        switch Array(arguments.prefix(2)) {
+        case ["auth", "status"], ["doctor", "project"], ["project", "show"], ["project", "discover"], ["project", "bind"],
+             ["native", "collector-identity"], ["native", "upload-context"], ["native", "stream-receipt"]:
+            return true
+        default: break
+        }
+        switch arguments.first {
+        case "sync", "upload-approve":
+            return arguments.contains("--scope-helper")
+        case "history-prepare":
+            return arguments.contains("--allow-upload")
+        case "upload-status":
+            return arguments.contains { $0 == "--check-server" || $0 == "--wait-server" || $0.hasPrefix("--wait-server=") }
+        default:
+            return false
+        }
     }
 
     typealias JSON = [String: Any]
@@ -900,6 +925,10 @@ struct FormSyService {
     static func runChecked(_ tool: URL, _ arguments: [String], cwd: URL? = nil,
                            environment: [String: String] = [:], timeout: TimeInterval = 45) async throws -> CommandOutput {
         let output = try await CommandRunner.run(tool, arguments, cwd: cwd, environment: environment, timeout: timeout)
+        return try checked(output, tool: tool)
+    }
+
+    private static func checked(_ output: CommandOutput, tool: URL) throws -> CommandOutput {
         guard output.status == 0 else {
             let raw = String(decoding: output.stderr, as: UTF8.self).split(whereSeparator: \.isNewline).last.map(String.init)
             throw FormSyFailure.message(raw.map(sanitize) ?? "\(tool.lastPathComponent) 退出码 \(output.status)。")
