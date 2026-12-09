@@ -37,7 +37,9 @@ struct FormSySessionVerification: Equatable {
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         guard let value = try? decoder.decode(Projection.self, from: bytes),
               value.readableTurnCount >= 0, value.indexedTurnCount >= value.readableTurnCount, value.linkedCommitCount >= 0,
-              (value.missingCodeOids + value.unrecordedCollectorOids).allSatisfy(FormSyService.gitObjectID) else { return nil }
+              (value.missingCodeOids + value.unrecordedCollectorOids).allSatisfy({
+                  FormSyService.gitObjectID($0) || FormSyService.worktreeIdentity($0)
+              }) else { return nil }
         indexedTurns = value.indexedTurnCount
         readableTurns = value.readableTurnCount
         exactReadableCount = value.readableTurnCountExact

@@ -7,6 +7,7 @@ struct SessionVerificationTests {
         sessionID: "session", streamID: "stream", oid: String(repeating: "2", count: 40), sequence: 12
     )
     private let code = String(repeating: "3", count: 40)
+    private let sha256Code = String(repeating: "4", count: 64)
 
     private var response: FormSyService.JSON {
         [
@@ -17,7 +18,7 @@ struct SessionVerificationTests {
             "receipt": ["projection": [
                 "indexed_turn_count": 4, "readable_turn_count": 2, "readable_turn_count_exact": false,
                 "linked_commit_count": 2, "linked_commit_count_exact": true, "collector_login": "collector", "collector_status": "matched",
-                "missing_code_oids": [code], "unrecorded_collector_oids": [code],
+                "missing_code_oids": [code], "unrecorded_collector_oids": [sha256Code],
             ]],
         ]
     }
@@ -33,7 +34,7 @@ struct SessionVerificationTests {
         #expect(report.collectorStatus == .matched)
         #expect(report.comparedCommits == 3)
         #expect(report.missingLinks == [code])
-        #expect(report.missingCommitCollectors == [code])
+        #expect(report.missingCommitCollectors == [sha256Code])
         #expect(FormSySessionVerificationResult(response, expected: anchor) == .report(report))
     }
 
