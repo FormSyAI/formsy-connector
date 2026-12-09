@@ -36,12 +36,41 @@ enum PrivateTraceSync {
     @MainActor private static var attemptedRegistration = false
     static var agent: SMAppService { .agent(plistName: "\(label).plist") }
 
-    static var status: String {
-        switch agent.status {
-        case .enabled: "后台运行 · 每分钟检查"
-        case .requiresApproval: "窗口打开期间同步 · 等待 macOS 批准后台运行"
-        default: "窗口打开期间同步"
+    private static var directory: URL {
+        FormSyService.home.appendingPathComponent("Library/Application Support/FormSy Connector/private-trace-sync",
+                                                 isDirectory: true)
+    }
+
+    private static var scheduledStart: URL { directory.appendingPathComponent("scheduled-start") }
+
+    static func canUseBackgroundAgent(_ status: SMAppService.Status, lastStart: Date?, now: Date = .now) -> Bool {
+        guard status == .enabled, let lastStart else { return false }
+        return (0...150).contains(now.timeIntervalSince(lastStart))
+    }
+
+    private static func canUseBackgroundAgent(_ status: SMAppService.Status) -> Bool {
+        canUseBackgroundAgent(status, lastStart: FileStamp(scheduledStart).date)
+    }
+
+    static func runScheduled() async {
+        if ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"] == label {
+            do {
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                        attributes: [.posixPermissions: 0o700])
+                try Data().write(to: scheduledStart, options: .atomic)
+            } catch {
+                log.error("Could not record Private Trace agent startup.")
+            }
         }
+        await run()
+    }
+
+    static var status: String {
+        let state = agent.status
+        if canUseBackgroundAgent(state) { return "后台每分钟检查 · 已确认启动" }
+        if state == .requiresApproval { return "窗口打开期间同步 · 等待 macOS 批准后台运行" }
+        if state == .enabled { return "窗口打开期间同步 · 等待确认后台启动" }
+        return "窗口打开期间同步"
     }
 
     @MainActor static func runWhileOpen() async {
@@ -58,7 +87,7 @@ enum PrivateTraceSync {
                     log.error("Private Trace agent registration failed (\(failure.domain, privacy: .public), \(failure.code)).")
                 }
             }
-            if service.status != .enabled { await run() }
+            if !canUseBackgroundAgent(service.status) { await run() }
             do { try await Task.sleep(for: .seconds(60)) }
             catch { return }
         }
@@ -162,15 +191,8 @@ enum PrivateTraceSync {
         let defaults = ConnectorSettings.defaults
         let settings = ConnectorSettings()
         guard !settings.traceConnections.isEmpty, let config = captureConfig(),
-              let root = config["runtime_root"] as? String, root.hasPrefix("/"),
-              let bytes = readBounded(URL(fileURLWithPath: root).appendingPathComponent("status.json"), limit: 4 * 1024 * 1024),
-              let snapshot = try? FormSyService.document(bytes) else { return }
-        let candidates = candidates(in: snapshot, groups: groups(defaults),
-                                    untracked: Set(defaults.stringArray(forKey: "untrackedWorktreeIDs") ?? []))
-        guard !candidates.isEmpty else { return }
+              let root = config["runtime_root"] as? String, root.hasPrefix("/") else { return }
 
-        let directory = FormSyService.home.appendingPathComponent("Library/Application Support/FormSy Connector/private-trace-sync",
-                                                                   isDirectory: true)
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                                     attributes: [.posixPermissions: 0o700])
@@ -180,6 +202,11 @@ enum PrivateTraceSync {
         defer { close(lock) }
         guard flock(lock, LOCK_EX | LOCK_NB) == 0 else { return }
 
+        guard let bytes = readBounded(URL(fileURLWithPath: root).appendingPathComponent("status.json"), limit: 4 * 1024 * 1024),
+              let snapshot = try? FormSyService.document(bytes) else { return }
+        let candidates = candidates(in: snapshot, groups: groups(defaults),
+                                    untracked: Set(defaults.stringArray(forKey: "untrackedWorktreeIDs") ?? []))
+        guard !candidates.isEmpty else { return }
         let cache = directory.appendingPathComponent("watermarks.json")
         let existing = readBounded(cache, limit: 4 * 1024 * 1024).flatMap { try? JSONDecoder().decode([String: Attempt].self, from: $0) } ?? [:]
         let keys = Set(candidates.map(\.key))

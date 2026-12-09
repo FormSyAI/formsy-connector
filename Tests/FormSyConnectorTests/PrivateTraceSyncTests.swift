@@ -35,6 +35,16 @@ struct PrivateTraceSyncTests {
         #expect(FormSyService.recentCaptureHeartbeat("invalid", now: now) == nil)
     }
 
+    @Test func backgroundSyncRequiresEvidenceOfARecentLaunch() {
+        let now = Date()
+        let prior = now.addingTimeInterval(-120)
+        #expect(PrivateTraceSync.canUseBackgroundAgent(.enabled, lastStart: prior, now: now))
+        #expect(!PrivateTraceSync.canUseBackgroundAgent(.enabled, lastStart: nil, now: now))
+        #expect(!PrivateTraceSync.canUseBackgroundAgent(.enabled, lastStart: now.addingTimeInterval(-151), now: now))
+        #expect(!PrivateTraceSync.canUseBackgroundAgent(.enabled, lastStart: now.addingTimeInterval(1), now: now))
+        #expect(!PrivateTraceSync.canUseBackgroundAgent(.requiresApproval, lastStart: prior, now: now))
+    }
+
     private func upload() -> FormSyService.JSON {
         let worktree = String(repeating: "a", count: 64)
         return [
