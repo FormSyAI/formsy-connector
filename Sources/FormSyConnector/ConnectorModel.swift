@@ -814,16 +814,27 @@ final class ConnectorModel {
         Task {
             let baseline = try? await codex.sessions(in: worktree.url)
             guard openingChat == request else { return }
-            openingChat = nil
-            let pending = baseline.map {
+            defer { if openingChat == request { openingChat = nil } }
+            pendingNewChat = baseline.map {
                 PendingCodexChat(worktreeID: worktree.id, existingSessionIDs: Set($0.map(\.id)), openedAt: .now)
             }
-            if NSWorkspace.shared.open(url) {
-                pendingNewChat = pending
-                notice = pendingNewChat == nil
-                    ? "已在 Codex 打开工作树。发送第一条消息后，可回到这里选择新会话。"
-                    : "已在 Codex 打开工作树。发送第一条消息后，这里会自动检查采集和绑定状态。"
-            } else { problem = "系统无法打开 Codex。请先安装 ChatGPT 桌面应用并打开 Codex。" }
+            let workspace = NSWorkspace.shared
+            let running = NSRunningApplication.runningApplications(withBundleIdentifier: "com.openai.codex")
+            let appURL = running.first(where: \.isActive)?.bundleURL
+                ?? (running.count == 1 ? running.first?.bundleURL : nil)
+                ?? workspace.urlForApplication(toOpen: url)
+            do {
+                guard let appURL else { throw FormSyFailure.message("未找到 Codex 桌面应用。") }
+                let configuration = NSWorkspace.OpenConfiguration()
+                configuration.activates = true
+                _ = try await workspace.open([url], withApplicationAt: appURL, configuration: configuration)
+                guard openingChat == request else { return }
+                notice = "已向 Codex 请求新建对话。请在新聊天中发送第一条消息，Connector 会检查会话绑定。"
+            } catch {
+                guard openingChat == request else { return }
+                pendingNewChat = nil
+                problem = "无法打开 Codex 新对话。请确认 ChatGPT 桌面应用已安装并打开 Codex。"
+            }
         }
     }
 

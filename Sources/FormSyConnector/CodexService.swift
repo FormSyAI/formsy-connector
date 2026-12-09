@@ -250,8 +250,7 @@ struct CodexService {
     func newChatURL(in worktree: URL) -> URL? {
         var components = URLComponents()
         components.scheme = "codex"
-        components.host = "threads"
-        components.path = "/new"
+        components.host = "new"
         components.queryItems = [URLQueryItem(name: "path", value: Self.directory(worktree.path).path)]
         return components.url
     }

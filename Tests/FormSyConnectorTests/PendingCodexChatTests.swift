@@ -3,6 +3,15 @@ import Testing
 @testable import FormSyConnector
 
 struct PendingCodexChatTests {
+    @Test func opensTheDocumentedComposerRouteWithTheExactWorktree() throws {
+        let worktree = URL(fileURLWithPath: "/tmp/Connector workspace #1", isDirectory: true)
+        let url = try #require(CodexService().newChatURL(in: worktree))
+        let components = try #require(URLComponents(url: url, resolvingAgainstBaseURL: false))
+        #expect(components.scheme == "codex")
+        #expect(components.host == "new")
+        #expect(components.queryItems == [.init(name: "path", value: worktree.resolvingSymlinksInPath().path)])
+    }
+
     private let worktree = CodexWorktree(url: URL(fileURLWithPath: "/qa/worktree", isDirectory: true), name: "QA", branch: nil)
     private let otherWorktree = CodexWorktree(url: URL(fileURLWithPath: "/qa/other", isDirectory: true), name: "Other", branch: nil)
     private let openedAt = Date(timeIntervalSince1970: 1_800_000_000.5)
