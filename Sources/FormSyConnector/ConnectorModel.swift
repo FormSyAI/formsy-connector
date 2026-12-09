@@ -500,7 +500,9 @@ final class ConnectorModel {
             let data = previous.diagnostics
             let age = Date().timeIntervalSince(previous.checkedAt)
             let pollingServer = data.gitReceipt != nil && ["pending", "unavailable"].contains(data.serverIngested)
-            let pollingCapture = data.captureEnabled == true && sessionID != nil && !data.hasCapturedActivities
+            let pollingCapture = sessionID != nil &&
+                (data.captureEnabled == true && !data.hasCapturedActivities ||
+                    data.needsSessionBinding(exactWorktree: exactSessionWorktree))
             let webExpired = previous.webCheckedAt.map { Date().timeIntervalSince($0) >= 300 } ?? false
             if age < 12 || (!pollingServer && !pollingCapture && !webExpired && Date().timeIntervalSince(base.verifiedAt) < 300) {
                 return
@@ -547,23 +549,17 @@ final class ConnectorModel {
             guard selectionRevision == revision, settings == currentSettings, !Task.isCancelled else { return }
             legacyTraceScope = nil
         }
-        if let chat = session, chat.id == sessionID, diagnostics.projectVerified, diagnostics.captureEnabled == true,
-           diagnostics.sessionBindingState == "awaiting_binding" ||
-            (diagnostics.sessionBindingState == "not_collected" && chat.cwd == worktree.url) {
-            if let previous = snapshot, previous.sessionBindingState == "awaiting_binding", !reloadSessions,
-               let problem = previous.sessionBindingProblem {
-                diagnostics.sessionBindingProblem = problem
-            } else {
-                do {
-                    try await service.bindSession(worktree: worktree.url, sessionID: chat.id, observedCWD: chat.cwd)
-                    if let rebound = await service.refreshLocalDiagnostics(worktree: worktree.url, sessionID: chat.id,
-                            traceConnections: currentSettings.traceConnections, using: diagnostics,
-                            exactSessionWorktree: exactSessionWorktree) { diagnostics = rebound }
-                } catch {
-                    diagnostics.sessionBindingProblem = error.localizedDescription
-                }
-                guard selectionRevision == revision, settings == currentSettings, !Task.isCancelled else { return }
+        if let chat = session, chat.id == sessionID,
+           diagnostics.needsSessionBinding(exactWorktree: exactSessionWorktree) {
+            do {
+                try await service.bindSession(worktree: worktree.url, sessionID: chat.id, observedCWD: chat.cwd)
+                if let rebound = await service.refreshLocalDiagnostics(worktree: worktree.url, sessionID: chat.id,
+                        traceConnections: currentSettings.traceConnections, using: diagnostics,
+                        exactSessionWorktree: exactSessionWorktree) { diagnostics = rebound }
+            } catch {
+                diagnostics.sessionBindingProblem = error.localizedDescription
             }
+            guard selectionRevision == revision, settings == currentSettings, !Task.isCancelled else { return }
         }
         let verifiedStamp = LinkWorkspaceStamp(worktree: worktree.url, server: currentSettings.server)
         if checkedWorkspace {
