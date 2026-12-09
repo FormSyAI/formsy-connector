@@ -462,22 +462,29 @@ struct FormSyService {
     }
 
     func checkServer(_ expected: FormSyGitReceipt) async -> String {
-        guard let cli = Self.cli else { return "unavailable" }
-        let receipt = await observation(cli, ["native", "stream-receipt", "--server", expected.origin,
-            "--expected-server-id", expected.serverID, "--project", expected.projectID, "--connection", expected.connectionID,
-            "--session", expected.sessionID, "--stream", expected.streamID, "--expected-oid", expected.oid,
-            "--expected-sequence", String(expected.sequence)] + (allowLoopbackHTTP ? ["--allow-loopback-http"] : []))
-        guard receipt["server_origin"] as? String == expected.origin, receipt["server_id"] as? String == expected.serverID,
-              receipt["project_id"] as? String == expected.projectID, receipt["connection_id"] as? String == expected.connectionID,
-              receipt["session_id"] as? String == expected.sessionID, receipt["stream_id"] as? String == expected.streamID,
-              receipt["expected_oid"] as? String == expected.oid, receipt["expected_sequence"] as? Int == expected.sequence else {
-            return receipt.isEmpty ? "unavailable" : "mismatch"
-        }
+        let receipt = await streamReceipt(expected)
+        guard Self.matchesStreamReceipt(receipt, expected) else { return receipt.isEmpty ? "unavailable" : "mismatch" }
         switch receipt["status"] as? String {
         case "server_ingested": return "ingested"
         case "pending", "not_found": return "pending"
         default: return "unavailable"
         }
+    }
+
+    func streamReceipt(_ expected: FormSyGitReceipt, options: [String] = [], timeout: TimeInterval = 19) async -> JSON {
+        guard let cli = Self.cli else { return [:] }
+        return await observation(cli, ["native", "stream-receipt", "--server", expected.origin,
+            "--expected-server-id", expected.serverID, "--project", expected.projectID, "--connection", expected.connectionID,
+            "--session", expected.sessionID, "--stream", expected.streamID, "--expected-oid", expected.oid,
+            "--expected-sequence", String(expected.sequence)] + (allowLoopbackHTTP ? ["--allow-loopback-http"] : [])
+            + options, timeout: timeout)
+    }
+
+    static func matchesStreamReceipt(_ receipt: JSON, _ expected: FormSyGitReceipt) -> Bool {
+        receipt["server_origin"] as? String == expected.origin && receipt["server_id"] as? String == expected.serverID
+            && receipt["project_id"] as? String == expected.projectID && receipt["connection_id"] as? String == expected.connectionID
+            && receipt["session_id"] as? String == expected.sessionID && receipt["stream_id"] as? String == expected.streamID
+            && receipt["expected_oid"] as? String == expected.oid && receipt["expected_sequence"] as? Int == expected.sequence
     }
 
     func login() async throws {
