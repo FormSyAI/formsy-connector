@@ -639,23 +639,15 @@ struct ConnectorView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             ForEach(model.sessions) { chat in
-                HStack(spacing: 2) {
-                    Button { Task { await model.selectSession(chat) } } label: {
-                        sidebarRow(chat.title, subtitle: chat.updatedAt?.formatted(date: .abbreviated, time: .shortened),
-                                   icon: "bubble.left", selected: model.session?.id == chat.id)
-                    }
-                    .buttonStyle(.plain)
-                    .help(chat.title)
-                    .contextMenu {
-                        Button("在 Codex 打开") { model.open(chat) }
-                        Button("修改标题…") { sheet = .rename(chat) }
-                    }
-                    if model.session?.id == chat.id {
-                        Button { sheet = .rename(chat) } label: { Image(systemName: "pencil") }
-                            .buttonStyle(.borderless)
-                            .accessibilityLabel("修改会话标题")
-                            .help("修改会话标题")
-                    }
+                Button { Task { await model.selectSession(chat) } } label: {
+                    sidebarRow(chat.title, subtitle: chat.updatedAt?.formatted(date: .abbreviated, time: .shortened),
+                               icon: "bubble.left", selected: model.session?.id == chat.id)
+                }
+                .buttonStyle(.plain)
+                .help(chat.title)
+                .contextMenu {
+                    Button("在 Codex 打开") { model.open(chat) }
+                    Button("重命名…") { sheet = .rename(chat) }
                 }
                 .disabled(model.operation != nil)
             }

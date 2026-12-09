@@ -554,8 +554,6 @@ struct UploadSheet: View {
             case "nothing_to_upload": model.notice = "此会话暂无新的可上传内容。"
             case "history_pending":
                 model.notice = result.gitOID.map { "Git 回执 · \($0) · 仍有已授权内容待上传" } ?? "仍有已授权内容待上传。"
-            case "git_confirmed_server_pending":
-                model.notice = result.gitOID.map { "Git 回执 · \($0) · 等待 Server 入库" } ?? "正在等待 Server 入库。"
             default:
                 model.notice = result.gitOID.map { "Git 回执 · \($0)" } ?? "上传处理状态 · \(result.status)"
             }
